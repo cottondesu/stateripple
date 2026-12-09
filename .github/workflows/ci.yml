@@ -94,6 +94,11 @@ jobs:
           # F03-RR-06: rerun once, and only when go test exits non-zero. The
           # first failure is kept and reported; see scripts/ci/gotest.sh.
           GOTEST_RERUN_ONCE: "1"
+          # Owner ruling 2026-12-10: these named skips are reported as NOT RUN
+          # and never counted as a pass; every other skip still fails the step.
+          GOTEST_SKIP_ALLOWED: >-
+            github.com/cottondesu/stateripple/internal/adapters=TestSIGCHLDDispositionFixture
+            github.com/cottondesu/stateripple/internal/adapters=TestSupervisorMirrorCoreDumpSuppressedLinux
         run: scripts/ci/gotest.sh "compat-${{ matrix.go }}" -count=1 -timeout=5m ./...
 
   # Both supported Go series with the strict offline policy, the race detector,
@@ -149,6 +154,11 @@ jobs:
           # F03-RR-06: rerun once, and only when go test exits non-zero. The
           # first failure is kept and reported; see scripts/ci/gotest.sh.
           GOTEST_RERUN_ONCE: "1"
+          # Owner ruling 2026-12-10: these named skips are reported as NOT RUN
+          # and never counted as a pass; every other skip still fails the step.
+          GOTEST_SKIP_ALLOWED: >-
+            github.com/cottondesu/stateripple/internal/adapters=TestSIGCHLDDispositionFixture
+            github.com/cottondesu/stateripple/internal/adapters=TestSupervisorMirrorCoreDumpSuppressedLinux
         run: scripts/ci/gotest.sh race -race -count=1 -timeout=5m ./...
 
       - name: Shuffled order, twice
@@ -156,6 +166,11 @@ jobs:
           # F03-RR-06: rerun once, and only when go test exits non-zero. The
           # first failure is kept and reported; see scripts/ci/gotest.sh.
           GOTEST_RERUN_ONCE: "1"
+          # Owner ruling 2026-12-10: these named skips are reported as NOT RUN
+          # and never counted as a pass; every other skip still fails the step.
+          GOTEST_SKIP_ALLOWED: >-
+            github.com/cottondesu/stateripple/internal/adapters=TestSIGCHLDDispositionFixture
+            github.com/cottondesu/stateripple/internal/adapters=TestSupervisorMirrorCoreDumpSuppressedLinux
         run: scripts/ci/gotest.sh shuffle -shuffle=on -count=2 -timeout=10m ./...
 
       # The groups below re-run named tests and fail if any of them is missing,
@@ -333,6 +348,11 @@ jobs:
           # F03-RR-06: rerun once, and only when go test exits non-zero. The
           # first failure is kept and reported; see scripts/ci/gotest.sh.
           GOTEST_RERUN_ONCE: "1"
+          # Owner ruling 2026-12-10: these named skips are reported as NOT RUN
+          # and never counted as a pass; every other skip still fails the step.
+          GOTEST_SKIP_ALLOWED: >-
+            github.com/cottondesu/stateripple/internal/adapters=TestSIGCHLDDispositionFixture
+            github.com/cottondesu/stateripple/internal/adapters=TestSupervisorMirrorCoreDumpSuppressedLinux
         run: scripts/ci/gotest.sh long-shuffle -shuffle=on -count=10 -timeout=60m ./...
 
   # Option 2a, tier 2: the accepted mutation harnesses and their classifier
@@ -427,6 +447,10 @@ jobs:
           # F03-RR-06: rerun once, and only when go test exits non-zero. The
           # first failure is kept and reported; see scripts/ci/gotest.sh.
           GOTEST_RERUN_ONCE: "1"
+          # Owner ruling 2026-12-10: these named skips are reported as NOT RUN
+          # and never counted as a pass; every other skip still fails the step.
+          GOTEST_SKIP_ALLOWED: >-
+            github.com/cottondesu/stateripple/internal/adapters=TestSIGCHLDDispositionFixture
         run: scripts/ci/gotest.sh darwin-unit -count=1 -timeout=10m ./...
 
       - name: Race detector
@@ -434,6 +458,10 @@ jobs:
           # F03-RR-06: rerun once, and only when go test exits non-zero. The
           # first failure is kept and reported; see scripts/ci/gotest.sh.
           GOTEST_RERUN_ONCE: "1"
+          # Owner ruling 2026-12-10: these named skips are reported as NOT RUN
+          # and never counted as a pass; every other skip still fails the step.
+          GOTEST_SKIP_ALLOWED: >-
+            github.com/cottondesu/stateripple/internal/adapters=TestSIGCHLDDispositionFixture
         run: scripts/ci/gotest.sh darwin-race -race -count=1 -timeout=20m ./...
 
       - name: Shuffled order, twice
@@ -441,6 +469,10 @@ jobs:
           # F03-RR-06: rerun once, and only when go test exits non-zero. The
           # first failure is kept and reported; see scripts/ci/gotest.sh.
           GOTEST_RERUN_ONCE: "1"
+          # Owner ruling 2026-12-10: these named skips are reported as NOT RUN
+          # and never counted as a pass; every other skip still fails the step.
+          GOTEST_SKIP_ALLOWED: >-
+            github.com/cottondesu/stateripple/internal/adapters=TestSIGCHLDDispositionFixture
         run: scripts/ci/gotest.sh darwin-shuffle -shuffle=on -count=2 -timeout=20m ./...
 
       - name: NF-04 native preflight, process supervision and output limits

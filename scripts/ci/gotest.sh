@@ -19,6 +19,13 @@
 #   * a skipped test, zero passing tests or a REQUIRE_TESTS violation in the
 #     first run is never rerun (and never rescued);
 #   * the same checks apply to the rerun.
+#
+# Named skip allow-list (Owner ruling 2026-12-10), GOTEST_SKIP_ALLOWED: space
+# separated "<package>=<top-level test>" entries. A skipped test is allowed
+# only when it is exactly that test, or one of its subtests, in exactly that
+# package. Allowed skips are reported separately as NOT RUN: they are never
+# counted as a pass, never satisfy REQUIRE_TESTS, and neither trigger nor block
+# the F03-RR-06 rerun. Every other skipped test still fails, exactly as before.
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
@@ -51,14 +58,45 @@ run_go_test() {
   elapsed=$(($(date +%s) - started))
 }
 
-# evaluate <log>: sets passed, failed, skipped and missing (REQUIRE_TESTS names
-# without a pass event). Test-level events only: package-level "skip" is go's
-# "[no test files]".
+# allowed_skip <package> <test>: succeeds when the skip is covered by an
+# exact "<package>=<top-level test>" entry of GOTEST_SKIP_ALLOWED.
+allowed_skip() {
+  local pkg=$1 test=$2 entry name
+  for entry in ${GOTEST_SKIP_ALLOWED:-}; do
+    case $entry in
+      "$pkg="*) ;;
+      *) continue ;;
+    esac
+    name=${entry#*=}
+    if [ "$test" = "$name" ] || [ "${test#"$name"/}" != "$test" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# evaluate <log>: sets passed, failed, skipped, allowed_n / allowed (skipped
+# tests covered by GOTEST_SKIP_ALLOWED), unexpected_n / unexpected (all other
+# skipped tests) and missing (REQUIRE_TESTS names without a pass event).
+# Test-level events only: package-level "skip" is go's "[no test files]".
 evaluate() {
-  local log_path=$1 name
+  local log_path=$1 name pkg test
   passed=$(grep -c '"Action":"pass","Package":"[^"]*","Test":' "$log_path" || true)
   failed=$(grep -c '"Action":"fail","Package":"[^"]*","Test":' "$log_path" || true)
   skipped=$(grep -c '"Action":"skip","Package":"[^"]*","Test":' "$log_path" || true)
+  allowed="" allowed_n=0 unexpected="" unexpected_n=0
+  skip_list=$({ grep '"Action":"skip","Package":"[^"]*","Test":' "$log_path" || true; } |
+    sed 's/.*"Package":"\([^"]*\)","Test":"\([^"]*\)".*/\1 \2/')
+  while read -r pkg test; do
+    [ -n "$pkg" ] || continue
+    if allowed_skip "$pkg" "$test"; then
+      allowed="$allowed $pkg=$test"
+      allowed_n=$((allowed_n + 1))
+    else
+      unexpected="$unexpected $pkg=$test"
+      unexpected_n=$((unexpected_n + 1))
+    fi
+  done <<<"$skip_list"
   missing=""
   for name in ${REQUIRE_TESTS:-}; do
     if ! grep -q "\"Action\":\"pass\",\"Package\":\"[^\"]*\",\"Test\":\"$name\"" "$log_path"; then
@@ -90,13 +128,14 @@ show_failures() {
 
 run_go_test "$log" "$@"
 evaluate "$log"
-echo "gotest[$label]: go test exit=$status passed=$passed failed=$failed skipped=$skipped elapsed=${elapsed}s log=$log"
+echo "gotest[$label]: go test exit=$status passed=$passed failed=$failed skipped=$skipped allowed-skipped=$allowed_n unexpected-skipped=$unexpected_n elapsed=${elapsed}s log=$log"
 
 # F03-RR-06: rerun once, only after a non-zero go test exit, and never when the
-# first run already broke the skip / zero-pass / REQUIRE_TESTS contract.
+# first run already broke the skip / zero-pass / REQUIRE_TESTS contract. A skip
+# covered by GOTEST_SKIP_ALLOWED is a reported NOT RUN, not a violation.
 if [ "$status" -ne 0 ] && [ "${GOTEST_RERUN_ONCE:-}" = 1 ]; then
-  if [ "$skipped" -ne 0 ] || [ "$passed" -eq 0 ] || [ -n "$missing" ]; then
-    echo "gotest[$label]: contract violation in the first run (skipped=$skipped passed=$passed required-not-passed:\"$missing\"); not rerun (F03-RR-06)" >&2
+  if [ "$unexpected_n" -ne 0 ] || [ "$passed" -eq 0 ] || [ -n "$missing" ]; then
+    echo "gotest[$label]: contract violation in the first run (unexpected-skipped=$unexpected_n passed=$passed required-not-passed:\"$missing\"); not rerun (F03-RR-06)" >&2
   else
     first_log="${log%.jsonl}.first-fail.jsonl"
     mv "$log" "$first_log"
@@ -107,9 +146,9 @@ if [ "$status" -ne 0 ] && [ "${GOTEST_RERUN_ONCE:-}" = 1 ]; then
     fi
     run_go_test "$log" "$@"
     evaluate "$log"
-    echo "gotest[$label]: rerun go test exit=$status passed=$passed failed=$failed skipped=$skipped elapsed=${elapsed}s log=$log (first failure kept in $first_log)"
+    echo "gotest[$label]: rerun go test exit=$status passed=$passed failed=$failed skipped=$skipped allowed-skipped=$allowed_n unexpected-skipped=$unexpected_n elapsed=${elapsed}s log=$log (first failure kept in $first_log)"
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      echo "gotest[$label]: rerun result: exit=$status passed=$passed failed=$failed skipped=$skipped" >>"$GITHUB_STEP_SUMMARY"
+      echo "gotest[$label]: rerun result: exit=$status passed=$passed failed=$failed skipped=$skipped allowed-skipped=$allowed_n unexpected-skipped=$unexpected_n" >>"$GITHUB_STEP_SUMMARY"
     fi
   fi
 fi
@@ -122,11 +161,25 @@ if [ "$status" -ne 0 ]; then
   problems=$((problems + 1))
 fi
 
-if [ "$skipped" -ne 0 ]; then
-  echo "gotest[$label]: $skipped test(s) were skipped; skipping is not allowed in CI:" >&2
-  grep '"Action":"skip","Package":"[^"]*","Test":' "$log" | sed 's/.*"Package":"\([^"]*\)","Test":"\([^"]*\)".*/  \1 \2/' >&2
+if [ "$unexpected_n" -ne 0 ]; then
+  echo "gotest[$label]: $unexpected_n test(s) were skipped without an allow-list entry; skipping is not allowed in CI:$unexpected" >&2
   problems=$((problems + 1))
 fi
+
+# Allowed skips stay visible: reported as NOT RUN, never folded into the pass count.
+if [ "$allowed_n" -ne 0 ]; then
+  note="gotest[$label]: allowed skip, NOT RUN and not a pass (GOTEST_SKIP_ALLOWED):$allowed"
+  echo "$note"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "$note" >>"$GITHUB_STEP_SUMMARY"
+  fi
+fi
+for entry in ${GOTEST_SKIP_ALLOWED:-}; do
+  case " $allowed " in
+    *" ${entry%%=*}="*) ;;
+    *) echo "gotest[$label]: note: allow-list entry matched no skip in this run: $entry" ;;
+  esac
+done
 
 if [ "$passed" -eq 0 ]; then
   echo "gotest[$label]: no test passed; the package or -run pattern selected nothing" >&2
