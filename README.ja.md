@@ -161,7 +161,7 @@ macOSとLinuxでは、各`go`コマンドはStateRipple親とは別の専用proc
 
 ### プラットフォーム対応（プロセス安全範囲）
 
-StateRippleは複数OS向けにbuildできますが、プロセス安全性の検証（上記private supervisor設計）は**macOS/arm64とLinux/arm64のみ**で、各々native検証済みです。Linux amd64はより古いテスト一式によるエミュレーション証拠のみで、native検証されていません。Linux amd64での継続的インテグレーション実行はプロセス安全性の証拠にはなりません。その他すべてのOSではsupervisor経路はcompileされず、`go`コマンドはGo標準のcontext cancellationを使用するため、この保護はありません（OpenBSD・Solaris・AIXではGo標準ライブラリ自身のcancel/reap競合すら構造的に残ります）。あるプラットフォーム向けにbuildできることは、その安全性の主張ではありません。本番workloadは検証済みプラットフォームで実行してください。
+StateRippleは複数OS向けにbuildできますが、プロセス安全性の検証（上記private supervisor設計）は**macOS/arm64とLinux/arm64のみ**で、各々native検証済みです（判断D4と承認済みプラットフォーム境界#18/#19: サポート対象範囲はこの範囲に限られます。範囲外での実行は安全保証の範囲外ですが、実行禁止ではありません）。Linux amd64はより古いテスト一式によるエミュレーション証拠のみで、native検証されていません。Linux amd64での継続的インテグレーション実行はプロセス安全性の証拠にはなりません。その他すべてのOSではsupervisor経路はcompileされず、`go`コマンドはGo標準のcontext cancellationを使用するため、この保護はありません（OpenBSD・Solaris・AIXではGo標準ライブラリ自身のcancel/reap競合すら構造的に残ります）。あるプラットフォーム向けにbuildできることは、その安全性の主張ではありません。本番workloadは検証済みプラットフォームで実行してください。
 
 承認済みプラットフォーム境界の5段階分類（build対応は決してプロセス安全性の対応ではなく、エミュレーション合格はnative合格でもありません）:
 
@@ -192,8 +192,8 @@ git status --short   # 未追跡ファイルも確認する（HEADがまだな�
 - **Go。** 1.26と1.27が対応toolchainであり、CIマトリクス全体です。1.26が最低version（`go.mod`の`go 1.26`）、1.27が現行系列で、1.23〜1.25はGoのセキュリティサポート対象外かつStateRipple v0.1.1をビルドできません。`check-latest: true`で各系列の現行セキュリティ修正パッチを選び、実際のversionをログ出力して検証します。すべて実際のtoolchainで実行し、`GOTOOLCHAIN=local`で自動切り替えを防ぎます。
 - **Git。** `analyze`を実行するもの（Gitを使うテストを含む）にはGit 2.45以上が必要です。CIは最初のステップで確認し、足りなければ明確に失敗します。versionは数値で比較し、skipはしません。
 - **オフライン。** `GOPROXY=off`や`GIT_NO_LAZY_FETCH=1`などはGo/Gitの取得制御であり、ネットワーク遮断ではありません。ビルド済みバイナリは、空のLinux network namespaceの中で、GitもGoも見えない状態にして`simulate`、`help`、`version`、Goldenのhash、終了コードを検証します。実際の`analyze`は別のnamespaceで実行します。
-- **実行テストとクロスコンパイル。** CIがテストを実行するのはLinuxだけです。他OS向けのビルドは、コンパイルできることの確認であり動作の確認ではありません。macOS、Windows、BSDでの実行はCIの対象外です。
-- **状態。** v0.1.0のworkflowは、`main`へのpush、手動`workflow_dispatch`（long shuffleを含む）、`pull_request`の3経路すべてでGitHub Actions上で成功しています。v0.1.1の変更（1.26/1.27マトリクス、`check-latest`、v0.1.1版数の期待値）はまだホスト上で実行されていません。証拠とRelease前チェックリストは[docs/CI.md](docs/CI.md)と[docs/VALIDATION.md](docs/VALIDATION.md)にあります。PR単位のconcurrency取消しは未観測です（追い越されたRunはありません）。
+- **実行テストとクロスコンパイル。** CIはLinuxで全テストを、macOS arm64（`macos-15`）ではnetwork namespaceを使わないテスト群を実行します。他OS向けのビルドは、コンパイルできることの確認であり動作の確認ではありません。Windows、BSDでの実行はCIの対象外です。macOSのjobは通常の回帰検証であり、F-03 Runtime certificationではありません。
+- **状態。** v0.1.0のworkflowは、`main`へのpush、手動`workflow_dispatch`（long shuffleを含む）、`pull_request`の3経路すべてでGitHub Actions上で成功しています。v0.1.1のリリース候補の変更（1.26/1.27マトリックス、`check-latest`、v0.1.1版数の期待値、Option 2a・RR-06・macOS arm64の各job）は、リリースブランチ上の手動`workflow_dispatch`で実行します。Release前に、リリースcommitに紐づく成功Runの記録が必要です。証拠とRelease前チェックリストは[docs/CI.md](docs/CI.md)と[docs/VALIDATION.md](docs/VALIDATION.md)にあります。PR単位のconcurrency取消しは未観測です（追い越されたRunはありません）。
 
 [設計](docs/ARCHITECTURE.md)、[スキーマ](docs/SCHEMA.md)、[検証証拠](docs/VALIDATION.md)を参照してください。Mandalaは開発上の宣言済み必須項目の追跡にだけ使用します。StateRipple本体の依存関係やドメインモデルには含めません。
 

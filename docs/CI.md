@@ -23,7 +23,7 @@ CI is verification only. It publishes nothing: no release, tag, package, contain
 |---|---|
 | `push` | branch `main` |
 | `pull_request` | target `main` (no `pull_request_target`, no `workflow_run`, no schedule) |
-| `workflow_dispatch` | manual; input `long_shuffle` (boolean, default false) adds the long shuffle job |
+| `workflow_dispatch` | manual, on any branch (the `push` and `pull_request` triggers cover `main` only, so a release branch is run by dispatch); input `long_shuffle` (boolean, default false) adds the long shuffle job |
 
 | Job | Runner | Go | Purpose | Job timeout |
 |---|---|---|---|---|
@@ -31,9 +31,17 @@ CI is verification only. It publishes nothing: no release, tag, package, contain
 | `enhanced` (matrix) | `ubuntu-24.04` | 1.26, 1.27 (one job each, `fail-fast: false`) | strict offline environment, race detector, shuffled order, named regression groups | 45 min |
 | `linux-binary` | `ubuntu-24.04` | 1.27 | built static binary: Git/Go-free and offline acceptance, then a real `analyze`, each inside an empty network namespace | 20 min |
 | `long-shuffle` | `ubuntu-24.04` | 1.27 | `-shuffle=on -count=10`; only for `workflow_dispatch` with `long_shuffle` | 90 min |
-| `ci-ok` | `ubuntu-24.04` | none | one status for branch protection: fails unless `compat`, `enhanced` and `linux-binary` succeeded | 5 min |
+| `o2a` | `ubuntu-24.04` | 1.27 | Option 2a mutation tiers: classifier self-tests and the static mutation corpora of the accepted v6 and compatibility v4 harnesses, run verbatim from `tools/o2a/` against a pristine copy of the checkout | 60 min |
+| `darwin` | `macos-15` (arm64) | 1.27 | macOS arm64 regression: gofmt, `go vet`, CLI build, unit, race detector, shuffled order, the named NF-04 and Option 2a static-guard groups and the Option 2a mutation tiers; no network-namespace acceptance | 120 min |
+| `ci-ok` | `ubuntu-24.04` | none | one status for branch protection: fails unless `compat`, `enhanced`, `linux-binary`, `o2a` and `darwin` succeeded | 5 min |
 
 The jobs do not depend on each other (`ci-ok` only reads their results), so a failure in one does not hide the others.
+
+`darwin` is ordinary regression verification under Owner decision OD-1 Option B. It is not an F-03 Runtime certification and is never cited as process-safety evidence; that evidence stays the natively recorded local verification for darwin/arm64 and linux/arm64.
+
+`scripts/ci/gotest.sh` runs its `go test` groups with `GOTEST_RERUN_ONCE=1` (F03-RR-06): when `go test` exits non-zero it reruns once, keeps the first stream as `gotest-<label>.first-fail.jsonl` and reports the failing test names in the step summary. A skipped test, zero passing tests or a `REQUIRE_TESTS` violation is never rerun and never rescued.
+
+Platform boundary (decisions D4, #18 and #19): the F-03 process-safety contract covers darwin/arm64 and linux/arm64 only. Running StateRipple on another GOOS is outside that safety-guarantee scope; it is not prohibited. CI on Linux amd64 and the `darwin` job are regression verification, never F-03 process-safety evidence; native linux/amd64 execution remains not run.
 
 ### Security configuration
 
@@ -169,7 +177,7 @@ All of the following are required; a green CI run alone is not a release decisio
 
 ## Not verified yet
 
-- The v0.1.1 unreleased changes have not run on GitHub Actions, including the 1.26/1.27 `compat`/`enhanced` matrix and `check-latest` patch resolution. The recorded green runs above are for v0.1.0. Local whole-suite, race, shuffle, available platform execution, and performance results for v0.1.1 are recorded in [VALIDATION.md](VALIDATION.md#v011-final-remediation-measurements-2026-10-22). The F-03 remediation (private-supervisor design) is implemented with regression tests; independent re-review, clearance and release approval have not been granted. Unexecuted native environments remain unverified.
+- The v0.1.1 release candidate is run on GitHub Actions through manual `workflow_dispatch` on the release branch, including the 1.26/1.27 `compat`/`enhanced` matrix and `check-latest` patch resolution; a green run recorded for the release commit is required before release and is not implied by this document. The recorded green runs above are for v0.1.0. Local whole-suite, race, shuffle, available platform execution, and performance results for v0.1.1 are recorded in [VALIDATION.md](VALIDATION.md#v011-final-remediation-measurements-2026-10-22). The F-03 remediation (private-supervisor design) is implemented with regression tests; its residual risks are conditionally accepted (D3-B, 2026-11-09) subject to the published conditions of use, and release approval has not been granted. Unexecuted native environments remain unverified.
 - PR-scoped concurrency cancellation: the `pull_request` event path itself is verified (runs 38027821273 and 38028313271 on PR #1), but a newer run cancelling an in-progress run of the same pull request has not been observed — the two runs executed sequentially, without an overlapping in-progress run (runs on `main` are never cancelled by design).
 - CPU count and speed of the hosted `ubuntu-24.04` runners: one runner's timings and its Git 2.55.0 are recorded above, but the fleet is not profiled.
 - macOS Intel, Windows, FreeBSD/OpenBSD/NetBSD, illumos execution.

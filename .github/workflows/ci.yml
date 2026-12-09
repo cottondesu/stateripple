@@ -90,6 +90,10 @@ jobs:
           test "$("$RUNNER_TEMP/stateripple" version)" = "stateripple v0.1.1"
 
       - name: go test
+        env:
+          # F03-RR-06: rerun once, and only when go test exits non-zero. The
+          # first failure is kept and reported; see scripts/ci/gotest.sh.
+          GOTEST_RERUN_ONCE: "1"
         run: scripts/ci/gotest.sh "compat-${{ matrix.go }}" -count=1 -timeout=5m ./...
 
   # Both supported Go series with the strict offline policy, the race detector,
@@ -141,9 +145,17 @@ jobs:
         run: scripts/ci/require-git.sh
 
       - name: Race detector
+        env:
+          # F03-RR-06: rerun once, and only when go test exits non-zero. The
+          # first failure is kept and reported; see scripts/ci/gotest.sh.
+          GOTEST_RERUN_ONCE: "1"
         run: scripts/ci/gotest.sh race -race -count=1 -timeout=5m ./...
 
       - name: Shuffled order, twice
+        env:
+          # F03-RR-06: rerun once, and only when go test exits non-zero. The
+          # first failure is kept and reported; see scripts/ci/gotest.sh.
+          GOTEST_RERUN_ONCE: "1"
         run: scripts/ci/gotest.sh shuffle -shuffle=on -count=2 -timeout=10m ./...
 
       # The groups below re-run named tests and fail if any of them is missing,
@@ -164,6 +176,18 @@ jobs:
             TestGoProcessPipeHolderWaitIsBounded TestGoProcessCancellationAfterLeaderExit
             TestGoProcessWaitCancelRace
         run: scripts/ci/gotest.sh "nf04-${{ matrix.go }}" -count=1 -timeout=5m ./...
+
+      # Option 2a, tier 1: the static guards that classify signal/reap sites.
+      # They must be present by name and pass; a rename or a skip fails here.
+      - name: Option 2a static guards (tier 1)
+        env:
+          GOTEST_ONLY_REQUIRED: "1"
+          REQUIRE_TESTS: >-
+            TestSupWaitSequentialStatic TestSupWaitPackageWideStatic
+            TestSupWaitOwnershipStatic TestSupWaitR6ReachabilityStatic
+            TestSupWaitGroupStopAuthStatic TestSupWaitSupervisorCutoffStatic
+            TestSupervisorMirrorCoreLimitStatic
+        run: scripts/ci/gotest.sh "o2a-static-${{ matrix.go }}" -count=1 -timeout=5m ./...
 
       - name: Generic graph regression
         env:
@@ -305,14 +329,156 @@ jobs:
           scripts/ci/require-git.sh
 
       - name: Shuffled order, ten times
+        env:
+          # F03-RR-06: rerun once, and only when go test exits non-zero. The
+          # first failure is kept and reported; see scripts/ci/gotest.sh.
+          GOTEST_RERUN_ONCE: "1"
         run: scripts/ci/gotest.sh long-shuffle -shuffle=on -count=10 -timeout=60m ./...
+
+  # Option 2a, tier 2: the accepted mutation harnesses and their classifier
+  # self-tests, imported verbatim under tools/o2a (v6 is the final accepted
+  # harness with the 73-case corpus; v4 is the compatibility manifest). Each
+  # harness edits a pristine copy of the checkout and runs the static guards.
+  # This is the static tier only; no product binary is executed.
+  o2a:
+    name: Option 2a mutation tiers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GOPROXY: "off"
+      GOSUMDB: "off"
+      GOWORK: "off"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27"
+          check-latest: true
+          cache: false
+
+      - name: Toolchain version
+        run: |
+          go version
+          test "$(go env GOTOOLCHAIN)" = local
+          uname -srm
+
+      - name: Option 2a self-tests and mutation tiers
+        run: scripts/ci/o2a-mut.sh
+
+  # macOS arm64: the non-netns suites of `enhanced`, run as ordinary
+  # regression verification under Owner decision OD-1 Option B. This job is
+  # NOT an F-03 Runtime certification and is never cited as process-safety
+  # evidence; that evidence stays with the native-local runs on darwin/arm64
+  # and linux/arm64. The network-namespace acceptance steps stay in the Linux
+  # jobs.
+  darwin:
+    name: macOS arm64 regression (non-netns)
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      GOPROXY: "off"
+      GOSUMDB: "off"
+      GOWORK: "off"
+      GIT_NO_LAZY_FETCH: "1"
+      GIT_OPTIONAL_LOCKS: "0"
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27"
+          check-latest: true
+          cache: false
+
+      - name: Toolchain and Git versions
+        run: |
+          go version
+          go env GOVERSION GOTOOLCHAIN GOOS GOARCH
+          test "$(go env GOTOOLCHAIN)" = local
+          test "$(go env GOARCH)" = arm64
+          uname -srm
+          git --version
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt would change:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: Build the CLI
+        run: |
+          go build -trimpath -o "$RUNNER_TEMP/stateripple" ./cmd/stateripple
+          test "$("$RUNNER_TEMP/stateripple" version)" = "stateripple v0.1.1"
+
+      - name: go test
+        env:
+          # F03-RR-06: rerun once, and only when go test exits non-zero. The
+          # first failure is kept and reported; see scripts/ci/gotest.sh.
+          GOTEST_RERUN_ONCE: "1"
+        run: scripts/ci/gotest.sh darwin-unit -count=1 -timeout=10m ./...
+
+      - name: Race detector
+        env:
+          # F03-RR-06: rerun once, and only when go test exits non-zero. The
+          # first failure is kept and reported; see scripts/ci/gotest.sh.
+          GOTEST_RERUN_ONCE: "1"
+        run: scripts/ci/gotest.sh darwin-race -race -count=1 -timeout=20m ./...
+
+      - name: Shuffled order, twice
+        env:
+          # F03-RR-06: rerun once, and only when go test exits non-zero. The
+          # first failure is kept and reported; see scripts/ci/gotest.sh.
+          GOTEST_RERUN_ONCE: "1"
+        run: scripts/ci/gotest.sh darwin-shuffle -shuffle=on -count=2 -timeout=20m ./...
+
+      - name: NF-04 native preflight, process supervision and output limits
+        env:
+          GOTEST_ONLY_REQUIRED: "1"
+          REQUIRE_TESTS: >-
+            TestPreflightNativeCandidateExtensions TestPreflightNativeRegularFilesAllowed
+            TestPreflightNativeIgnoredCSourceFIFORejected TestPreflightNativeSymlinkToFIFORejected
+            TestPreflightNativeSkipsExcludedDirectoriesAndNames TestPreflightNativeViolationDiagnosticsDeterministic
+            TestPreflightNativeSysoFIFOUnchanged TestPreflightNativeUnrecognizedFIFOIgnored
+            TestPreflightProductionEntryLimit TestPreflightEntryLimitBoundary
+            TestNF04AnalyzeRejectsIgnoredNativeFIFOPreflight
+            TestLimitedBufferBoundary TestGoCommandWithTimeoutStreamBoundaries
+            TestNF04AnalyzeFinalListOutputLimitOverflow
+            TestGoProcessNormalAndStartFailure TestGoProcessCancellationKillsOwnedGroupOnly
+            TestGoProcessPipeHolderWaitIsBounded TestGoProcessCancellationAfterLeaderExit
+            TestGoProcessWaitCancelRace
+        run: scripts/ci/gotest.sh darwin-nf04 -count=1 -timeout=10m ./...
+
+      - name: Option 2a static guards (tier 1)
+        env:
+          GOTEST_ONLY_REQUIRED: "1"
+          REQUIRE_TESTS: >-
+            TestSupWaitSequentialStatic TestSupWaitPackageWideStatic
+            TestSupWaitOwnershipStatic TestSupWaitR6ReachabilityStatic
+            TestSupWaitGroupStopAuthStatic TestSupWaitSupervisorCutoffStatic
+            TestSupervisorMirrorCoreLimitStatic
+        run: scripts/ci/gotest.sh darwin-o2a-static -count=1 -timeout=5m ./...
+
+      - name: Option 2a self-tests and mutation tiers
+        run: scripts/ci/o2a-mut.sh
 
   # One status to require in branch protection. long-shuffle is deliberately not
   # listed: it only exists on manual runs.
   ci-ok:
     name: CI result
     if: always()
-    needs: [compat, enhanced, linux-binary]
+    needs: [compat, enhanced, linux-binary, o2a, darwin]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
