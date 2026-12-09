@@ -1,6 +1,6 @@
 # Continuous integration
 
-This document describes the GitHub Actions workflow of StateRipple v0.1.0, what it verifies and what it does not, and the gates that must pass before a first release.
+This document describes the GitHub Actions workflow of StateRipple v0.1.1 (unreleased; the `compat` build step now expects `stateripple v0.1.1` from `stateripple version`, and both `compat` and `enhanced` now matrix over Go 1.26 and 1.27 with `check-latest: true` — the recorded green runs below predate that change), what it verifies and what it does not, and the gates that must pass before a first release.
 
 **Status (2026-10-10).** The workflow and its helper scripts were written and checked locally (see [VALIDATION.md](VALIDATION.md)), and the workflow has since run green on GitHub Actions on all three of its trigger paths — `push`, `workflow_dispatch` and `pull_request`:
 
@@ -27,8 +27,8 @@ CI is verification only. It publishes nothing: no release, tag, package, contain
 
 | Job | Runner | Go | Purpose | Job timeout |
 |---|---|---|---|---|
-| `compat` (matrix) | `ubuntu-24.04` | 1.23, 1.26, 1.27 (one job each, `fail-fast: false`) | gofmt, `go vet`, CLI build, `go test` | 20 min |
-| `enhanced` | `ubuntu-24.04` | 1.27 | strict offline environment, race detector, shuffled order, named regression groups | 45 min |
+| `compat` (matrix) | `ubuntu-24.04` | 1.26, 1.27 (one job each, `fail-fast: false`) | gofmt, `go vet`, CLI build, `go test` | 20 min |
+| `enhanced` (matrix) | `ubuntu-24.04` | 1.26, 1.27 (one job each, `fail-fast: false`) | strict offline environment, race detector, shuffled order, named regression groups | 45 min |
 | `linux-binary` | `ubuntu-24.04` | 1.27 | built static binary: Git/Go-free and offline acceptance, then a real `analyze`, each inside an empty network namespace | 20 min |
 | `long-shuffle` | `ubuntu-24.04` | 1.27 | `-shuffle=on -count=10`; only for `workflow_dispatch` with `long_shuffle` | 90 min |
 | `ci-ok` | `ubuntu-24.04` | none | one status for branch protection: fails unless `compat`, `enhanced` and `linux-binary` succeeded | 5 min |
@@ -51,10 +51,11 @@ To update an action: resolve the new release tag to its commit (`gh api repos/ac
 
 | Go | Role |
 |---|---|
-| 1.26, 1.27 | Supported Go (Go supports the two latest releases). Security-supported. |
-| 1.23 | The minimum version StateRipple builds and tests with (`go 1.23` in `go.mod`). Out of Go's security support: it is a backward-compatibility check, not a recommendation to run on it. |
+| 1.26 | The minimum version StateRipple v0.1.1 builds and tests with (`go 1.26` in `go.mod`). Security-supported. |
+| 1.27 | The current Go series. Security-supported. |
+| 1.23–1.25 | Out of Go's security support and unsupported for building StateRipple v0.1.1; not in the CI matrix. Analyzed repositories may still declare these versions in their own `go.mod`. The historical v0.1.0 record of a Go 1.23.12 full-suite pass is preserved in [VALIDATION.md](VALIDATION.md) and is not evidence about v0.1.1. |
 
-All three run the real toolchain from `actions/setup-go`, which resolves a patch release of the requested minor version — 1.23.12, 1.26.8 and 1.27.2 in the recorded hosted runs (the local measurements in [VALIDATION.md](VALIDATION.md) used 1.26.9, so the resolved patch is not always the newest). The workflow pins only the minor version and does not guarantee the latest patch. The job prints `go version` and `go env GOVERSION GOTOOLCHAIN` and fails if the toolchain is not the requested minor version or `GOTOOLCHAIN` is not `local`. If Go 1.23 fails to build or test, that is a failure of the minimum-version promise and is reported as such; tests are never skipped to make it green.
+Both series run the real toolchain from `actions/setup-go` with `check-latest: true`, which selects the newest published patch release of the requested minor at run time, so each series gets the current security patch. The job prints `go version` and `go env GOVERSION GOTOOLCHAIN`, logs the resolved patch, and fails if the toolchain is outside the requested minor series or `GOTOOLCHAIN` is not `local`. (The recorded hosted runs of the v0.1.0 workflow — 1.23.12, 1.26.8, 1.27.2 — predate `check-latest` and are historical.) If Go 1.26 fails to build or test, that is a failure of the minimum-version promise and is reported as such; tests are never skipped to make it green.
 
 ## Git 2.45 or later
 
@@ -77,13 +78,14 @@ Tests that need Git fail, never skip, when Git is too old. The suite itself asse
 | `compat` | `gofmt -l .` (must print nothing), `go vet ./...`, `go build ./cmd/stateripple` and `stateripple version`, `go test -count=1 ./...` | `-timeout=5m` |
 | `enhanced` | `go test -race -count=1 ./...` | `-timeout=5m` |
 | `enhanced` | `go test -shuffle=on -count=2 ./...` | `-timeout=10m` |
-| `enhanced` | five named groups (below), each `go test -count=1 ./...` limited to its tests | `-timeout=5m` |
+| `enhanced` | six named groups (below), each `go test -count=1 ./...` limited to its tests | `-timeout=5m` |
 | `long-shuffle` (manual) | `go test -shuffle=on -count=10 ./...` | `-timeout=60m` |
 
 Named groups in `enhanced` (the exact test names are in the workflow):
 
 | Group | Covers |
 |---|---|
+| NF-04 native preflight, process supervision and output limits | 19 required test names: native candidate classification, regular/FIFO/symlink handling, exclusions, deterministic diagnostics, entry limits, real CLI canary, owned-group lifecycle and exact 64 MiB boundaries; observer-failure safety remains BLOCKED |
 | Generic graph regression | generic node/edge kinds, attenuation 0..3, zero-attenuation cycles and chains at the generation limit, reference-model comparison, large sparse graph, input-order determinism |
 | Snapshot golden and hash | pinned golden reports and hashes, defaults normalization, repeatable runs |
 | Git-free acceptance | the built binary with an empty `PATH` and no Git or Go (GF-01 to GF-15), version, generic Text output |
@@ -94,7 +96,7 @@ Named groups in `enhanced` (the exact test names are in the workflow):
 
 ### Expected time
 
-Measured locally (not on GitHub Actions); hosted runners have different CPUs, so treat these as the order of magnitude and expect the first real run to differ:
+Historical v0.1.0 timings measured locally, not current v0.1.1 expectations. Hosted runners have different CPUs; the current remediation measurements are in [VALIDATION.md](VALIDATION.md#v011-final-remediation-measurements-2026-10-22).
 
 | Command | macOS arm64 (Apple M1), Go 1.23.12 / 1.26.9 / 1.27.2 | Linux arm64 container (Debian 13, Git 2.47.3, no network), Go 1.23.12 / 1.26.9 / 1.27.2 |
 |---|---|---|
@@ -167,11 +169,14 @@ All of the following are required; a green CI run alone is not a release decisio
 
 ## Not verified yet
 
+- The v0.1.1 unreleased changes have not run on GitHub Actions, including the 1.26/1.27 `compat`/`enhanced` matrix and `check-latest` patch resolution. The recorded green runs above are for v0.1.0. Local whole-suite, race, shuffle, available platform execution, and performance results for v0.1.1 are recorded in [VALIDATION.md](VALIDATION.md#v011-final-remediation-measurements-2026-10-22). The F-03 remediation (private-supervisor design) is implemented with regression tests; independent re-review, clearance and release approval have not been granted. Unexecuted native environments remain unverified.
 - PR-scoped concurrency cancellation: the `pull_request` event path itself is verified (runs 38027821273 and 38028313271 on PR #1), but a newer run cancelling an in-progress run of the same pull request has not been observed — the two runs executed sequentially, without an overlapping in-progress run (runs on `main` are never cancelled by design).
 - CPU count and speed of the hosted `ubuntu-24.04` runners: one runner's timings and its Git 2.55.0 are recorded above, but the fleet is not profiled.
 - macOS Intel, Windows, FreeBSD/OpenBSD/NetBSD, illumos execution.
 
 ## Known limits
+
+The current v0.1.1 release gate remains closed. The F-03 remediation (private-supervisor design: sole-owner signalling authorized by ordering and ownership under the OS reservation of unreaped IDs, with non-reaping observation at defined observation points and foreign-reap detection dependent on their placement, rather than per-signal OS re-verification, fatal ownership loss, sequential parent-side kill/wait) is implemented with regression tests and awaits independent re-review and clearance. F-01B requires explicit maintainer acceptance of parent-SIGKILL descendant residue. Historical hosted CI success does not satisfy either gate, and the updated workflow has not run on GitHub Actions.
 
 - The checks assert StateRipple's behavior in the tested environments; they do not prove the absence of other defects, and a pattern scan cannot prove the absence of every secret.
 - `-race` needs cgo and a C compiler, which the hosted Linux runner provides.

@@ -93,7 +93,7 @@ fi
 
 # ---- help and version ------------------------------------------------------------
 expect_exit 0 "version" version
-check "version text" grep -qx 'stateripple v0.1.0' "$work/out"
+check "version text" grep -qx 'stateripple v0.1.1' "$work/out"
 for form in help --help -h "simulate --help" "analyze --help"; do
   # shellcheck disable=SC2086
   expect_exit 0 "$form" $form

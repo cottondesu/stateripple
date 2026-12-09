@@ -29,7 +29,7 @@ func inputFile(t *testing.T, data string) string {
 func TestVersion(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := cli.Run(context.Background(), []string{"version"}, &stdout, &stderr)
-	if code != 0 || stdout.String() != "stateripple v0.1.0\n" || stderr.Len() != 0 {
+	if code != 0 || stdout.String() != "stateripple v0.1.1\n" || stderr.Len() != 0 {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }

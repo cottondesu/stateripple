@@ -34,9 +34,8 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
-  # Minimum, supported and current Go on Linux. Go 1.23 is the lowest version
-  # StateRipple claims; it is out of security support and is built and tested
-  # here only to prove backward compatibility.
+  # The supported Go series on Linux. 1.26 is the minimum StateRipple builds
+  # and tests with (go.mod); 1.23-1.25 are unsupported for building v0.1.1.
   compat:
     name: Go ${{ matrix.go }}
     runs-on: ubuntu-24.04
@@ -44,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        go: ["1.23", "1.26", "1.27"]
+        go: ["1.26", "1.27"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +52,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ matrix.go }}
+          check-latest: true
           cache: false
 
       - name: Toolchain versions
@@ -87,18 +87,23 @@ jobs:
       - name: Build the CLI
         run: |
           go build -trimpath -o "$RUNNER_TEMP/stateripple" ./cmd/stateripple
-          test "$("$RUNNER_TEMP/stateripple" version)" = "stateripple v0.1.0"
+          test "$("$RUNNER_TEMP/stateripple" version)" = "stateripple v0.1.1"
 
       - name: go test
         run: scripts/ci/gotest.sh "compat-${{ matrix.go }}" -count=1 -timeout=5m ./...
 
-  # Go 1.27 with the strict offline policy, the race detector, shuffled order and
-  # explicit, named regression groups. The strict variables are acquisition
-  # policy for Go and Git, not network isolation (see linux-binary for that).
+  # Both supported Go series with the strict offline policy, the race detector,
+  # shuffled order and explicit, named regression groups. The strict variables
+  # are acquisition policy for Go and Git, not network isolation (see
+  # linux-binary for that).
   enhanced:
-    name: Enhanced validation (Go 1.27, strict environment)
+    name: Enhanced validation (Go ${{ matrix.go }}, strict environment)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.26", "1.27"]
     env:
       GOPROXY: "off"
       GOSUMDB: "off"
@@ -113,14 +118,22 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27"
+          go-version: ${{ matrix.go }}
+          check-latest: true
           cache: false
 
       - name: Toolchain and environment
+        env:
+          WANT_GO: ${{ matrix.go }}
         run: |
           go version
           go env GOVERSION GOTOOLCHAIN GOPROXY GOSUMDB GOWORK GOFLAGS
           env | grep -E '^(GO(TOOLCHAIN|PROXY|SUMDB|WORK|FLAGS|EXPERIMENT)|GIT_[A-Z_]+)=' | sort
+          got=$(go env GOVERSION)
+          case "$got" in
+            "go$WANT_GO" | "go$WANT_GO".*) ;;
+            *) echo "expected Go $WANT_GO.x, the runner has $got" >&2; exit 1 ;;
+          esac
           test "$(go env GOTOOLCHAIN)" = local
           test "$(go env GOPROXY)" = off
 
@@ -135,6 +148,23 @@ jobs:
 
       # The groups below re-run named tests and fail if any of them is missing,
       # skipped or failing, so a rename or a silent skip cannot turn them green.
+      - name: NF-04 native preflight, process supervision and output limits
+        env:
+          GOTEST_ONLY_REQUIRED: "1"
+          REQUIRE_TESTS: >-
+            TestPreflightNativeCandidateExtensions TestPreflightNativeRegularFilesAllowed
+            TestPreflightNativeIgnoredCSourceFIFORejected TestPreflightNativeSymlinkToFIFORejected
+            TestPreflightNativeSkipsExcludedDirectoriesAndNames TestPreflightNativeViolationDiagnosticsDeterministic
+            TestPreflightNativeSysoFIFOUnchanged TestPreflightNativeUnrecognizedFIFOIgnored
+            TestPreflightProductionEntryLimit TestPreflightEntryLimitBoundary
+            TestNF04AnalyzeRejectsIgnoredNativeFIFOPreflight
+            TestLimitedBufferBoundary TestGoCommandWithTimeoutStreamBoundaries
+            TestNF04AnalyzeFinalListOutputLimitOverflow
+            TestGoProcessNormalAndStartFailure TestGoProcessCancellationKillsOwnedGroupOnly
+            TestGoProcessPipeHolderWaitIsBounded TestGoProcessCancellationAfterLeaderExit
+            TestGoProcessWaitCancelRace
+        run: scripts/ci/gotest.sh "nf04-${{ matrix.go }}" -count=1 -timeout=5m ./...
+
       - name: Generic graph regression
         env:
           GOTEST_ONLY_REQUIRED: "1"
@@ -211,6 +241,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.27"
+          check-latest: true
           cache: false
 
       - name: Toolchain versions
@@ -265,6 +296,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.27"
+          check-latest: true
           cache: false
 
       - name: Toolchain and Git versions

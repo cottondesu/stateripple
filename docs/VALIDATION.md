@@ -1,8 +1,8 @@
-# Validation evidence — StateRipple v0.1.0
+# StateRipple validation evidence
 
 Records below the first section were written while the project was named RiskLife (module `github.com/cottondesu/risklife`). They are kept as history; their binary names, module path and Mandala wording refer to that name. Before publication, local absolute paths in every record (home, workspace, backup and uniquely named temporary directories) were replaced by placeholders such as `<backup-directory>` and `<temporary-directory>`; commands, conditions and results were not changed. Text in angle brackets is a placeholder, not a literal or runnable path. Generic operating-system paths (`/private/tmp`, `/var` → `/private/var` on macOS) are kept where a result depends on them. The rename did not change any computation, canonical JSON or hash (see the first section).
 
-## Current record: GitHub Actions hosted runs (2026-10-10)
+## Historical v0.1.0 record: GitHub Actions hosted runs (2026-10-10)
 
 The workflow `.github/workflows/ci.yml` runs on GitHub-hosted `ubuntu-24.04` runners (Linux 6.17.0-1022-azure x86_64; the version gate printed Git 2.55.0 in every job of every run). The following five selected GitHub-hosted runs are recorded below as evidence — the runs cited by [docs/CI.md](CI.md), not an exhaustive history. This closes the hosted items of the "Not verified" list in the CI-preparation record below; that record and its limits are unchanged history. No run published anything (`contents: read`, no upload step). Evidence:
 
@@ -605,3 +605,121 @@ HEAD hashing checks context between files, so a very large regular file can dela
 Release approval requires independent re-audit and identification of the approved release artifact. This remediation does not publish or authorize a release.
 
 Remediation verdict: PASS for the seven reproduced findings and the checks described above. Readiness: READY FOR INDEPENDENT RE-AUDIT. A fresh read-only code review found no remaining blocker after the private-output-permission refinement and confirmed that shared-buffer hashing preserves ordinary-file semantics. This is remediation evidence, not independent final release approval.
+
+## Historical v0.1.1 NF-04 implementation checkpoint, 2026-10-22
+
+This section first records the historical NF-04 implementation checkpoint before F-01 through F-07 remediation. Its verdict and reviewer availability are historical. The current remediation status appears in the final subsection below. All preceding validation records are preserved. The baseline is v0.1.0 commit `2334ba7573c1d0b4565189c93f780b35e08ea81d`. Local HEAD, origin/main, and the v0.1.0 tag still point to that commit. No publishing operation was performed.
+
+Specification lock passes for metadata-only Go-input preflight, the 250000-entry bound, a 300-second deadline per Go command, 2-second pipe WaitDelay, macOS/Linux owned-process-group cancellation, and fatal typed interruption. Ordinary dependency failures remain incomplete. CLI help/version identify v0.1.1. Normal JSON and Text report bytes, schema 1, canonical input hash, and RiskPropagationV1 remain unchanged. The Text report retains its legacy v0.1.0 heading for byte compatibility. No dependency, public timeout option, output-writer change, or cat-file batching was added.
+
+The local specification, per-file ownership, full N01-N30 evidence matrix, commands, limits, and AI session history are in a local uncommitted NF-04 record under `.audit/` (not published, not linked here). Raw logs and measurement scripts are local uncommitted evidence under `.audit/`.
+
+### Local quality gates
+
+The host is macOS arm64, Apple M1, Go 1.27.1, Git 2.52.0 with `--no-lazy-fetch`. Go uses a writable temporary cache and `GOTOOLCHAIN=local`. Test counts include subtests. Successful runs contain no skipped tests.
+
+| Check | Exit | Result / evidence under `.audit/` |
+|---|---|---|
+| `gofmt -l .` | 0 | No unformatted paths. |
+| `go vet ./...` | 0 | `nf04-vet-complete.log`. |
+| `go test -json -count=1 -timeout=5m ./...` | 0 | 563 passes, `nf04-unit-authorized.jsonl`. |
+| `go test -json -race -count=1 -timeout=5m ./...` | 0 | 563 passes, no race report, `nf04-race.jsonl`. |
+| `go test -json -shuffle=on -count=2 -timeout=10m ./...` | 0 | 1126 passes, `nf04-shuffle.jsonl`. |
+| Final `go test -json -race -shuffle=on -count=2 -timeout=3m ./internal/cli` | 0 | 388 passes including the final added partial-JSON test, `nf04-cli-final-race-shuffle.jsonl`. |
+| Repeated cancellation checks | 0 | Ten repetitions pass, `nf04-cancellation-repeat.log`. |
+| `git diff --check` | 0 | No whitespace errors. |
+
+Only the last CLI test addition and its stronger timing assertion followed the whole-suite runs. The complete final CLI package was then tested with race and shuffled repetition. The combined evidence covers all 566 final host test/subtest names. It does not imply each earlier whole-suite log contains 566 passes.
+
+The successful whole-suite runs include existing golden JSON, pinned canonical SHA-256, risk/reference-model, exit 0/1/2, Git/Go-independent simulate, validation, no-clobber, Git/Go offline acquisition, and HEAD-integrity checks. New tests cover ignored FIFO rejection before any Go invocation, deterministic escaped diagnostics, real Unix sockets, synthetic device modes, symlinks, exclusions, nested-module warnings, injected entry-limit boundaries, cancellation, deadline classification, normal command streams, ordinary dependency errors, and partial JSON rejection. Ready-synchronized process fixtures check group ownership, unrelated-group survival, stopped children, Start failure, retained pipes, late cancellation after leader exit, and fifty Wait/cancel races. Real CLI SIGTERM and partial-JSON interruption tests check exit 1, no new output, preservation of existing output, and child termination.
+
+The production entry-limit value is asserted to be 250000. Tests inject small bounds to verify exact-limit success and next-entry rejection. Device modes are injected without creating privileged devices. Short test durations verify deadline behavior without a five-minute sleep. These are explicit test boundaries.
+
+An initial sandbox run could not bind the socket fixture and was repeated with authorized host access. One early immediate liveness assertion raced asynchronous SIGKILL delivery. The corrected assertion polls for at most one second, below the helper's four-second self-expiry. Repeated cancellation and later race/shuffle gates pass. Failure logs are retained. No existing tests were deleted or skipped to obtain success.
+
+### Platform measurements
+
+The pre-existing `stateripple-ci-verified:3.13.16` image runs Linux arm64 with Go 1.26.1 and Git 2.47.3. Containers use no network, a read-only root/source mount, tmpfs work/cache directories, `--init`, and `--pull=never`. No image or toolchain was downloaded.
+
+| Environment | Actual result |
+|---|---|
+| macOS arm64 native | Full host unit/race/shuffle and final CLI package checks above pass. |
+| Linux arm64 native container | Whole suite exits 0 with 560 passes and no skips, `nf04-linux-arm64-unit-final.log`. Platform-specific test sets differ from Darwin. |
+| Linux amd64 emulated in the arm64 VM | Selected NF-04 adapter/CLI tests execute with exit 0, 59 passes and no skips, `nf04-linux-amd64-emulated.log`. This is not native amd64 execution. |
+| Linux arm64 and emulated amd64 | The final partial-JSON CLI interruption test also executes on both with exit 0, `nf04-linux-final-partial-report.log`. |
+| Linux amd64/arm64, Darwin amd64/arm64, Windows amd64 | CGO-disabled Go 1.27.1 cross-builds succeed, `nf04-cross-build.log`. Compilation is not execution evidence. |
+
+Minimum Go 1.23 execution/build, native Linux amd64 execution, macOS Intel execution, Windows execution, and v0.1.1 GitHub Actions are NOT RUN. This record predates the Go version policy change: `go.mod` now declares `go 1.26`, Go 1.23–1.25 no longer build StateRipple v0.1.1, and Go 1.23 execution is no longer a release gate. Historical CI does not approve this patch.
+
+### Performance and unchanged maintenance contracts
+
+Five alternating warm runs per binary and case compare the pre-change baseline executable with the target on identical clean disposable repositories. All 30 measured invocations exit 0, complete, and produce byte-identical JSON reports. The host has eight logical CPUs. Initial load averages are 1.82/3.34/3.99. See `nf04-performance.py` and `nf04-performance.jsonl`.
+
+| Go sources / other files / packages | v0.1.0 median, range in seconds | v0.1.1 median, range in seconds | Preflight median in milliseconds |
+|---|---|---|---|
+| 10 / 0 / 1 | 0.552471, 0.506772 to 0.579971 | 0.513373, 0.505473 to 0.539168 | 0.159822 |
+| 100 / 0 / 10 | 2.221069, 2.097568 to 2.398055 | 2.191856, 2.138385 to 2.298971 | 1.107837 |
+| 1000 / 9000 / 100 | 20.351650, 20.224212 to 21.003114 | 20.668503, 20.535619 to 20.972375 | 57.226219 |
+
+No serious regression is observed in these fixtures. The largest median increases 1.56% and ranges overlap. No speedup or statistically significant difference is claimed. The preflight median is about 0.28% of total elapsed time for that case. Five independent microbench results and ranges are in `nf04-preflight-benchmark.log`. An untimed CPU profile filtered to preflightGoFiles puts 2.02 of 2.07 seconds of matching CPU samples in filesystem syscalls. Fixture setup/cleanup samples are excluded from that interpretation. An untimed wrapper counts 10/100/1000 unchanged single-blob Git calls. Source inspection and subprocess sampling support the inference that this unchanged path limits large-fixture time, without assigning it an exact fraction. No general large-repository timing guarantee is made.
+
+Comparative baseline/target disposable fixtures also preserve NF-03 and NF-07 behavior. Regular documentation/source/base `.go` symlinks remain incomplete. Dangling/directory symlinks remain fatal. Tracked testdata/unused nested modules and workspaces remain incomplete. Unused local replacement remains complete. Missing root module remains fatal. Report-producing results are byte-equal and HEAD is unchanged. Both executables reject a 250-byte output basename before publication, with no output and unchanged sentinel. Existing cleanup-failure tests retain exit 1 with complete published output and possible temporary hardlink. See `nf04-assessment.jsonl`. Output code is unchanged. NEW-01 batching and its 100/1000/10000-file comparative optimization benchmark remain deferred to v0.1.2.
+
+### Coverage tracking, AI ownership, and decision
+
+Mandala CLI v0.4.0 and the installed Skill contract were inspected. The Skill declares tested CLI v0.4.0 and has no separate embedded Skill release version. Existing unrelated goal `Implement and validate RiskLife v0.1.0` occupies all root slots, so no NF-04 state was written. Manual specification and test tables replace that tracking. Final read-only required-gaps query exits 1 with the pre-existing `oss.ci-actions-run` and `oss.first-push` gaps. State and Git exclude hashes are unchanged. These unrelated declarations neither approve nor fail the new measured tests.
+
+GLM `zai-coding-plan/glm-5.3` through actual OpenCode 2.0.32 runs implements ordinary preflight, deadlines, classification, tests, and version/docs. Codex owns specification lock, review/fix orchestration, evidence, and the safety escalation for group signaling before child reaping. Codex also implements lifecycle and Analyze cancellation code and strengthens a CLI timing assertion. This work is attributed accurately in the local record.
+
+Formal independent Claude review is BLOCKED and NOT RUN. Claude Code is logged out and tested OpenCode Claude routes fail authentication or model availability. The final no-tools check returned 401, session `ses_ea118a20bffeOqxHg7CahwA2zD`. Those availability checks are not reviews. The implementation-session Codex checks do not count as independent approval. No credentials, models, subscriptions, or tools were installed or changed.
+
+Final decision is READY FOR INDEPENDENT REVIEW. There is no release-ready verdict. Residual limits include concurrent input replacement, blocking metadata/large-file cancellation latency, parent SIGKILL, process-group escape, unkillable kernel states, arbitrary wrapper isolation, and lack of OS-wide network isolation. Pipe deadlines bound inherited pipe waits rather than reaping all descendants. Unsupported OS keep direct-child cancellation only. The separate stateripple-skill package 0.1.1 still pins CLI v0.1.0 exactly and was not modified. No commit, push, PR, tag, release, reset, or clean was performed in the target repository.
+
+### Go version policy, CI matrix, remediation documentation status, and F-03 (2026-10-22)
+
+This subsection records the documentation/CI implementation checkpoint before the final integrated source freeze. The checks below do not replace final source-matched evidence. New command logs, source manifests, test counts and independent Claude CLI reviews are local uncommitted records under `.audit/remediation-v0.1.1/`; they are not public links. F-03 remains BLOCKED, so this remediation is not ready for release or approval. Earlier records above remain historical.
+
+**F-03 is BLOCKED.** The child-observation error path does not have a proven identity-safe recovery: an observer (`waitid`) failure can leave a later group signal whose PID-safety is unproven, and no observer-error PID safety is claimed anywhere in v0.1.1 documentation. The no-reused-PID argument applies only while child observation succeeds. The separate F-03 safety assessment (local `.audit/` record) requires a supported Darwin/Linux design proof before any implementation; release and independent re-review readiness remain closed while this defect remains. F-01B (parent SIGKILL residue) remains RESIDUAL_RISK_PENDING_ACCEPTANCE and requires explicit maintainer acceptance.
+
+**Go version policy.** `go.mod` declares exactly `go 1.26` with no `toolchain` directive. The CI `compat` matrix is 1.26/1.27 with `GOTOOLCHAIN: local`, `check-latest: true` (current security patch per series) and a step that logs and asserts the resolved series; the `enhanced` job (race, shuffle, named regression groups) now runs the same 1.26/1.27 matrix with the same policy; `linux-binary` and `long-shuffle` also pass `check-latest: true`. The zero-test and skip-enforcement contract of `scripts/ci/gotest.sh` is unchanged. No fixture `go.mod` was modified. v0.1.1 has not run on GitHub Actions; hosted v0.1.0 green runs are historical.
+
+**Actual local checks for this unit (2026-10-22, macOS arm64 host, Go 1.27.1, `GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOWORK=off`):**
+
+| Check | Result |
+|---|---|
+| `go test -count=1 -timeout=10m ./...` (Go 1.27.1 host) | exit 0, all packages `ok` |
+| `gofmt -l .` / `go vet ./...` (Go 1.27.1 host, after all edits) | no unformatted paths; vet exit 0 |
+| `go build -trimpath` + `stateripple version` (Go 1.27.1 host) | build ok; `stateripple v0.1.1` |
+| Container `stateripple-ci-verified:3.13.16`, Linux arm64, no network, read-only root, `--pull=never`, Go 1.26.1, Git 2.47.3: `go build -trimpath`, `version`, `go vet ./...`, `go test -count=1 ./...` | exit 0; version `stateripple v0.1.1`; vet clean; all 8 packages `ok` |
+| `go test -race -count=1 -timeout=15m ./...` (Go 1.27.1 host, sequential rerun) | exit 0; all 8 packages `ok`; no data race reported |
+| `go test -shuffle=on -count=2 -timeout=15m ./...` (Go 1.27.1 host, sequential rerun) | exit 0; all 8 packages `ok` in both shuffled counts |
+| `git diff --check` | no whitespace errors |
+| Workflow YAML parse of `.github/workflows/ci.yml` (Ruby/Psych) | parse OK; jobs `compat`, `enhanced`, `linux-binary`, `long-shuffle`, `ci-ok`; `compat` matrix `[1.26 1.27]`; `enhanced` matrix `[1.26 1.27]`; `GOTOOLCHAIN: local` |
+
+An earlier host race run and an earlier host shuffled run overlapped each other and observed deterministic failures in two test files that a concurrent F-04 worker created mid-run (`internal/adapters/output_limit_boundary_test.go`, `internal/cli/nf04_output_limit_unix_test.go`); no data race was reported there and all pre-existing tests passed. The sequential reruns above were run alone after that worker stabilized its files and pass completely. Those files are owned by the F-04 unit, not by this documentation unit.
+
+**Native-source remediation.** F-02 now implements the case-sensitive `.go .c .h .cc .cpp .cxx .hh .hpp .hxx .m .s .S .sx .f .F .for .f90 .swig .swigcxx` candidate set, verified directly in installed Go 1.26.1 and 1.27.1 `go/build` definitions. Tests cover regular sources, native FIFOs, symlink targets, exclusions, deterministic diagnostics, and a real CLI canary proving rejection before Go starts. `.syso` remains outside this build-constraint mitigation; no general safety claim is made for `.syso` special files. The 250000-entry bound and traversal rules remain unchanged.
+
+**Go minimum boundary.** StateRipple v0.1.1 does not build on Go 1.23–1.25; the last v0.1.0 Go 1.23.12 full-suite passes (macOS arm64, Linux arm64 container, GitHub Actions Linux amd64) are historical v0.1.0 evidence. Analyzed repositories' older `go.mod` directives remain valid input and are never rewritten. Race/shuffle on Go 1.26 and native amd64/Windows/macOS-Intel execution remain NOT RUN for this unit.
+
+## v0.1.1 final remediation measurements, 2026-10-22
+
+This is the current remediation record. The earlier NF-04 and documentation-unit checkpoints above are historical; their NOT RUN and reviewer-availability statements describe those checkpoints. Completed measurements on the remediated source are:
+
+| Check | Go 1.27.1, macOS arm64 native | Go 1.26.1, Linux arm64 native container |
+|---|---|---|
+| Build and vet | exit 0 | exit 0 |
+| Full unit suite | 609 passes | 606 passes |
+| Race suite | 609 passes, no race report | 606 passes, no race report |
+| Shuffle, two runs | 1218 passes | 1212 passes |
+| Test failures / skips | 0 / 0 | 0 / 0 |
+
+Counts include subtests. These runs include native FIFO preflight, exact 64 MiB output boundaries, SIGTERM and owned-group cancellation, golden/schema/hash, offline controls, HEAD integrity and no-clobber checks. Final per-run source manifests and immutable metadata are local uncommitted evidence under `.audit/remediation-v0.1.1/`, not public links. Review corrections are checked against a new source manifest rather than reusing evidence whose source changed. Installed Go patches are measured versions, not a claim of the latest security patches; the updated hosted CI selects current patches and has NOT RUN.
+
+The current verdict is BLOCKED for F-03. The observer-error signal path remains unfixed and lacks deterministic fault-injection verification. General passing tests do not establish observer-error PID safety. F-01B remains RESIDUAL_RISK_PENDING_ACCEPTANCE; no maintainer acceptance or release approval is implied. Fresh read-only `claude` CLI review is available and has confirmed these blockers.
+
+Linux amd64 emulation passes 40 selected NF-04/process/preflight tests, with CGO disabled. It is not native amd64 or race execution. Linux amd64/arm64, Darwin amd64/arm64 and Windows amd64 cross-builds pass; native amd64, macOS Intel and Windows execution, Go 1.26 on macOS, Go 1.27 on Linux, and v0.1.1 GitHub Actions remain NOT RUN.
+
+The first remediation snapshot's warm small/medium/large Go/text fixture comparisons have 30 successful timed samples, complete reports and byte equality. Baseline/target median seconds are 0.033230/0.033126, 0.086727/0.089188 and 0.861970/0.849491. These precede the review corrections to documentation, CI assertions and test placement. Each case uses five alternating runs per side after warmup in an isolated Go 1.26.1 Linux arm64 container. Ranges overlap; no speedup or native-heavy workload claim is made. NEW-01 batching remains deferred.
+
+The subsequent R2 correction snapshot repeats the same warm comparisons after all other validation jobs finish: baseline/target medians are 0.037521/0.038499, 0.098185/0.100631 and 0.944766/0.943651 seconds. All 30 timed samples again succeed with complete byte-equal reports, clean fixtures and overlapping ranges. Final editorial corrections change only this document, CI documentation and the unreleased changelog; they do not change executable or test source. These measurements establish no observer-error safety or release approval.

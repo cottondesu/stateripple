@@ -1,0 +1,157 @@
+//go:build (darwin && !ios) || (linux && !android)
+
+package adapters
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func processFixture(t *testing.T, ctx context.Context, mode, ready string) *exec.Cmd {
+	t.Helper()
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := newGoProcess(ctx)
+	cmd.Path = bin
+	cmd.Args = []string{bin, "-test.run=^TestGoProcessFixture$"}
+	cmd.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE="+mode, "STATERIPPLE_PROCESS_READY="+ready)
+	return cmd
+}
+
+func TestGoProcessFixture(t *testing.T) {
+	mode := os.Getenv("STATERIPPLE_PROCESS_FIXTURE")
+	if mode == "" {
+		return
+	}
+	ready := os.Getenv("STATERIPPLE_PROCESS_READY")
+	if mode == "success" {
+		fmt.Fprint(os.Stdout, "stdout bytes")
+		fmt.Fprint(os.Stderr, "stderr bytes")
+		os.Exit(0)
+	}
+	if mode == "failure" {
+		os.Exit(7)
+	}
+	if mode == "report-core-limit" {
+		// F03-HR-03: the worker reports its own current RLIMIT_CORE so the
+		// parent can prove the supervisor never clamps the worker's dump
+		// budget (file-generation-free inheritance check).
+		var rl syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_CORE, &rl); err != nil {
+			fmt.Fprintf(os.Stdout, "RLIMIT_CORE error %v\n", err)
+			os.Exit(3)
+		}
+		fmt.Fprintf(os.Stdout, "RLIMIT_CORE cur=%d max=%d\n", rl.Cur, rl.Max)
+		os.Exit(0)
+	}
+	if mode == "tree" || mode == "pipe" || mode == "pipe-failure" {
+		child := exec.Command(os.Args[0], "-test.run=^TestGoProcessFixture$")
+		child.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=block", "STATERIPPLE_PROCESS_READY="+ready+".child")
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if mode == "pipe-failure" {
+			os.Exit(7)
+		}
+		if mode == "pipe" {
+			os.Exit(0)
+		}
+	}
+	group, err := syscall.Getpgid(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ready, []byte(fmt.Sprintf("%d %d", os.Getpid(), group)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if mode == "stopped" {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mode == "signal-self" {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
+		os.Exit(9)
+	}
+	if mode == "signal-fatal" {
+		// Die by an arbitrary fatal signal natively, exactly like a Go
+		// tool crashing with SIGSEGV/SIGABRT/...: the runtime handler is
+		// reset first so the default action applies (F03-IR-06 fixture).
+		num, err := strconv.Atoi(os.Getenv("STATERIPPLE_PROCESS_SIGNAL"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := syscall.Signal(num)
+		if sig != syscall.SIGKILL && sig != syscall.SIGSTOP {
+			// SIGKILL/SIGSTOP cannot be reset or caught; for every other
+			// signal the reset must succeed, so a failure is a test error.
+			if err := resetSignalDefault(sig); err != nil {
+				t.Fatalf("reset %v: %v", sig, err)
+			}
+		}
+		if err := syscall.Kill(os.Getpid(), sig); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
+		os.Exit(9)
+	}
+	time.Sleep(4 * time.Second)
+	os.Exit(0)
+}
+
+func readyProcess(t *testing.T, path string) (int, int) {
+	t.Helper()
+	until := time.Now().Add(5 * time.Second)
+	for time.Now().Before(until) {
+		data, err := os.ReadFile(path)
+		var pid, group int
+		if err == nil {
+			if n, scanErr := fmt.Sscan(string(data), &pid, &group); scanErr == nil && n == 2 && pid > 1 && group > 1 {
+				return pid, group
+			}
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("process did not become ready: %s", filepath.Base(path))
+	return 0, 0
+}
+
+func processRunning(pid int) bool {
+	if data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
+		if _, state, ok := strings.Cut(string(data), ") "); ok && strings.HasPrefix(state, "Z ") {
+			return false
+		}
+	}
+	return syscall.Kill(pid, 0) == nil
+}
+
+func awaitProcessStopped(t *testing.T, pid int) {
+	t.Helper()
+	if !processStoppedWithin(pid, 6*time.Second) {
+		t.Errorf("fixture process %d remains alive", pid)
+	}
+}
+
+func processStoppedWithin(pid int, budget time.Duration) bool {
+	until := time.Now().Add(budget)
+	for processRunning(pid) && time.Now().Before(until) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	return !processRunning(pid)
+}

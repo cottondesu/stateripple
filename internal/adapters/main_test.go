@@ -12,6 +12,12 @@ import (
 var inheritedGoPolicy = []string{"GOFLAGS", "GOEXPERIMENT", "GOWORK"}
 
 func TestMain(m *testing.M) {
+	// Private supervisor role dispatch comes first: the supervisor child
+	// never runs tests and never observes the environment normalization
+	// below.
+	if HasSupervisorRole() {
+		os.Exit(RunSupervisorRole())
+	}
 	for _, key := range inheritedGoPolicy {
 		os.Unsetenv(key)
 	}

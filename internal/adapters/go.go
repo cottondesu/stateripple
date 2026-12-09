@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -86,6 +87,13 @@ func goGraph(ctx context.Context, root string, meta *Metadata) (snapshot.Snapsho
 	meta.BuildContext.Module = mod.Path
 	data, listErr := command(ctx, root, "go", "list", "-e", "-json", "-deps", "-test", "-mod=readonly", "./...")
 	if listErr != nil {
+		// An interrupted or fatally failed go list may have left truncated
+		// JSON: never parse it into a graph. Ordinary nonzero exits below
+		// still degrade to an incomplete result with useful package data.
+		var fatal *goExecutionError
+		if errors.As(listErr, &fatal) || errors.Is(listErr, context.Canceled) || errors.Is(listErr, context.DeadlineExceeded) {
+			return s, nil, listErr
+		}
 		meta.warn(listErr.Error())
 	}
 	packages := []goPackage{}

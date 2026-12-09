@@ -15,7 +15,7 @@ import (
 	"github.com/cottondesu/stateripple/internal/snapshot"
 )
 
-const help = "StateRipple v0.1.0 - deterministic state propagation over any graph\nUsage:\n  stateripple simulate --input snapshot.json [--format json|text] [--out path]\n  stateripple analyze [--base revision] [--format json|text] [--out path]\n  stateripple version\nSimulate propagates seeded risk over the canonical snapshot graph. It needs no Git, Go, repository, or network.\nAnalyze is an optional Git+Go adapter: it compares base (default HEAD~1) to HEAD in a clean single-module Go repository and requires Git 2.45.0 or later.\nExit codes: 0 complete, 1 input/execution error, 2 incomplete result (generation limit or incomplete adapter evidence).\n"
+const help = "StateRipple v0.1.1 - deterministic state propagation over any graph\nUsage:\n  stateripple simulate --input snapshot.json [--format json|text] [--out path]\n  stateripple analyze [--base revision] [--format json|text] [--out path]\n  stateripple version\nSimulate propagates seeded risk over the canonical snapshot graph. It needs no Git, Go, repository, or network.\nAnalyze is an optional Git+Go adapter: it compares base (default HEAD~1) to HEAD in a clean single-module Go repository and requires Git 2.45.0 or later.\nExit codes: 0 complete, 1 input/execution error, 2 incomplete result (generation limit or incomplete adapter evidence).\n"
 
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -30,7 +30,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			diagnose(stderr, "version accepts no arguments")
 			return 1
 		}
-		return writeHelp(stdout, stderr, "stateripple v0.1.0\n")
+		return writeHelp(stdout, stderr, "stateripple v0.1.1\n")
 	}
 	if args[0] != "simulate" && args[0] != "analyze" {
 		diagnose(stderr, "unknown command %q", args[0])

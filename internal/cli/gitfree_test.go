@@ -153,10 +153,10 @@ func TestGitFreeAcceptance(t *testing.T) {
 				t.Fatalf("%v: code=%d stdout=%s stderr=%s", args, res.code, res.stdout, res.stderr)
 			}
 		}
-		if res := runIsolated(t, bin, t.TempDir(), "version"); string(res.stdout) != "stateripple v0.1.0\n" {
+		if res := runIsolated(t, bin, t.TempDir(), "version"); string(res.stdout) != "stateripple v0.1.1\n" {
 			t.Fatalf("version %q", res.stdout)
 		}
-		if res := runIsolated(t, bin, t.TempDir(), "help"); !bytes.HasPrefix(res.stdout, []byte("StateRipple v0.1.0")) || !bytes.Contains(res.stdout, []byte("stateripple simulate")) {
+		if res := runIsolated(t, bin, t.TempDir(), "help"); !bytes.HasPrefix(res.stdout, []byte("StateRipple v0.1.1")) || !bytes.Contains(res.stdout, []byte("stateripple simulate")) {
 			t.Fatalf("help %s", res.stdout)
 		}
 	})

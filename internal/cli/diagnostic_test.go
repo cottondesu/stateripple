@@ -177,7 +177,7 @@ func TestHelpAndUsageTextAndStreams(t *testing.T) {
 		{[]string{"simulate", "--unknown"}, 1, "", "flag provided but not defined: -unknown\n" + simulateUsage},
 		{[]string{"analyze", "--base"}, 1, "", "flag needs an argument: -base\n" + analyzeUsage},
 		{[]string{}, 1, "", help},
-		{[]string{"version"}, 0, "stateripple v0.1.0\n", ""},
+		{[]string{"version"}, 0, "stateripple v0.1.1\n", ""},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			var stdout, stderr bytes.Buffer

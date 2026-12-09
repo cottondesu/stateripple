@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,8 +22,17 @@ type Metadata struct {
 
 func (m *Metadata) warn(s string) { m.Incomplete = true; m.Warnings = append(m.Warnings, s) }
 
-func Analyze(ctx context.Context, root, base string) (snapshot.Snapshot, Metadata, error) {
+func Analyze(ctx context.Context, root, base string) (collected snapshot.Snapshot, metadata Metadata, resultErr error) {
+	defer func() {
+		if err := ctx.Err(); err != nil {
+			collected = snapshot.Snapshot{}
+			resultErr = errors.Join(err, resultErr)
+		}
+	}()
 	m := Metadata{Changes: []report.FileChange{}, UnknownChanges: []string{}, Warnings: []string{}}
+	if err := ctx.Err(); err != nil {
+		return snapshot.Snapshot{}, m, err
+	}
 	absolute, err := filepath.Abs(root)
 	if err != nil {
 		return snapshot.Snapshot{}, m, fmt.Errorf("root: %w", err)
@@ -70,6 +80,9 @@ func Analyze(ctx context.Context, root, base string) (snapshot.Snapshot, Metadat
 			m.warn("nested Go modules are unsupported: " + p)
 		}
 	}
+	if err := preflightGoFiles(ctx, root, preflightEntryLimit); err != nil {
+		return snapshot.Snapshot{}, m, err
+	}
 	s, packages, err := goGraph(ctx, root, &m)
 	if err != nil {
 		return s, m, err
@@ -99,6 +112,9 @@ func Analyze(ctx context.Context, root, base string) (snapshot.Snapshot, Metadat
 	}
 	patterns, err := formerEmbeds(ctx, root, base)
 	if err != nil {
+		if ctx.Err() != nil {
+			return snapshot.Snapshot{}, m, errors.Join(ctx.Err(), err)
+		}
 		m.warn("base embed analysis incomplete: " + err.Error())
 	}
 	var former map[string][]owner
