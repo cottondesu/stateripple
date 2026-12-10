@@ -120,7 +120,7 @@ show_failures() {
   local log_path=$1
   if command -v jq >/dev/null 2>&1; then
     jq -r 'select(.Action=="fail") | "FAIL \(.Package) \(.Test // "(package)")"' "$log_path" | sort -u | head -50 >&2 || true
-    jq -r 'select(.Action=="output" and (.Output | test("^(--- FAIL|FAIL|panic:|\s+\S+\.go:[0-9]+:)"))) | .Output' "$log_path" | head -80 >&2 || true
+    jq -r 'select(.Action=="output" and (.Output | test("^(--- FAIL|FAIL|panic:|[[:space:]]+[^[:space:]]+\\.go:[0-9]+:)"))) | .Output' "$log_path" | head -80 >&2 || true
   else
     tail -n 40 "$log_path" >&2
   fi
@@ -141,6 +141,8 @@ if [ "$status" -ne 0 ] && [ "${GOTEST_RERUN_ONCE:-}" = 1 ]; then
     mv "$log" "$first_log"
     note="gotest[$label]: FIRST FAILURE preserved (F03-RR-06 preserve-first-fail / rerun-once); go test exit=$status; failing tests: $(failing_tests "$first_log" | tr '\n' ';'); first log: $first_log"
     echo "$note" >&2
+    # Show initial failure even if the one permitted rerun succeeds.
+    show_failures "$first_log"
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
       echo "$note" >>"$GITHUB_STEP_SUMMARY"
     fi

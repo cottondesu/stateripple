@@ -101,6 +101,16 @@ jobs:
             github.com/cottondesu/stateripple/internal/adapters=TestSupervisorMirrorCoreDumpSuppressedLinux
         run: scripts/ci/gotest.sh "compat-${{ matrix.go }}" -count=1 -timeout=5m ./...
 
+      # Initial failures may contain test output; retain for 7 days only.
+      - name: Preserve RR-06 first-failure JSON
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rr06-first-fail-compat-${{ matrix.go }}
+          path: ${{ runner.temp }}/gotest-*.first-fail.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
+
   # Both supported Go series with the strict offline policy, the race detector,
   # shuffled order and explicit, named regression groups. The strict variables
   # are acquisition policy for Go and Git, not network isolation (see
@@ -258,6 +268,16 @@ jobs:
             TestReportFailureStagesNeverPublishPartialOutput TestPathDiagnosticsEscapeHostileFileNames
         run: scripts/ci/gotest.sh output-safety -count=1 -timeout=5m ./...
 
+      # Initial failures may contain test output; retain for 7 days only.
+      - name: Preserve RR-06 first-failure JSON
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rr06-first-fail-enhanced-${{ matrix.go }}
+          path: ${{ runner.temp }}/gotest-*.first-fail.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
+
   # The built binary, outside `go test`: Git/Go-free simulate, canonical bytes and
   # hashes, exit codes and output safety inside an empty network namespace, then
   # a real `analyze` (Git and Go present) inside another one.
@@ -294,6 +314,9 @@ jobs:
         run: |
           scripts/ci/require-git.sh
           scripts/ci/test-require-git.sh
+
+      - name: Go test gate diagnostic self-tests
+        run: bash scripts/ci/test-gotest-diagnostics.sh
 
       - name: Build a static Linux binary
         run: |
@@ -354,6 +377,16 @@ jobs:
             github.com/cottondesu/stateripple/internal/adapters=TestSIGCHLDDispositionFixture
             github.com/cottondesu/stateripple/internal/adapters=TestSupervisorMirrorCoreDumpSuppressedLinux
         run: scripts/ci/gotest.sh long-shuffle -shuffle=on -count=10 -timeout=60m ./...
+
+      # Initial failures may contain test output; retain for 7 days only.
+      - name: Preserve RR-06 first-failure JSON
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rr06-first-fail-long-shuffle
+          path: ${{ runner.temp }}/gotest-*.first-fail.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Option 2a, tier 2: the accepted mutation harnesses and their classifier
   # self-tests, imported verbatim under tools/o2a (v6 is the final accepted
@@ -504,6 +537,16 @@ jobs:
 
       - name: Option 2a self-tests and mutation tiers
         run: scripts/ci/o2a-mut.sh
+
+      # Initial failures may contain test output; retain for 7 days only.
+      - name: Preserve RR-06 first-failure JSON
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rr06-first-fail-darwin
+          path: ${{ runner.temp }}/gotest-*.first-fail.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
 
   # One status to require in branch protection. long-shuffle is deliberately not
   # listed: it only exists on manual runs.
