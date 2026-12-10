@@ -6,6 +6,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
@@ -59,6 +62,14 @@ func startRawSupervisor(t *testing.T, cfg *goSupConfig) *rawSup {
 // injection to force observation branches; F03-IR-03/RR-8).
 func startRawSupervisorEnv(t *testing.T, cfg *goSupConfig, extraEnv []string) *rawSup {
 	t.Helper()
+	return startRawSupervisorOpt(t, cfg, extraEnv, nil, nil)
+}
+
+// startRawSupervisorOpt is the general raw spawn: rawConfig, when non-nil,
+// replaces the encoded worker config (to reach pre-READY failures), and
+// stderr, when non-nil, captures the supervisor's own stderr.
+func startRawSupervisorOpt(t *testing.T, cfg *goSupConfig, extraEnv []string, rawConfig []byte, stderr io.Writer) *rawSup {
+	t.Helper()
 	ctrlR, ctrlW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +101,7 @@ func startRawSupervisorEnv(t *testing.T, cfg *goSupConfig, extraEnv []string) *r
 	cmd := exec.Command(bin)
 	cmd.Stdin = ctrlR
 	cmd.Stdout = statW
-	cmd.Stderr = nil
+	cmd.Stderr = stderr
 	cmd.Env = supervisorRoleEnv(nonce)
 	cmd.Env = append(cmd.Env, extraEnv...)
 	cmd.ExtraFiles = []*os.File{configR, outW, werrW}
@@ -103,9 +114,12 @@ func startRawSupervisorEnv(t *testing.T, cfg *goSupConfig, extraEnv []string) *r
 	outW.Close()
 	werrW.Close()
 
-	data, err := encodeSupConfig(cfg)
-	if err != nil {
-		t.Fatal(err)
+	data := rawConfig
+	if data == nil {
+		data, err = encodeSupConfig(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := writeRawSupConfig(configW, data); err != nil {
 		t.Fatal(err)
@@ -184,6 +198,38 @@ func (rs *rawSup) expectStat(t *testing.T, typ string, timeout time.Duration) st
 	return f
 }
 
+// expectStatSeq is expectStat with the status sequence asserted.
+func (rs *rawSup) expectStatSeq(t *testing.T, typ string, seq int, timeout time.Duration) statFrame {
+	t.Helper()
+	f := rs.expectStat(t, typ, timeout)
+	if f.S != seq {
+		t.Fatalf("stat frame %s sequence = %d, want %d (%+v)", f.T, f.S, seq, f)
+	}
+	return f
+}
+
+// expectFatal expects a FATAL frame at the given sequence with the given
+// cause and errno.
+func (rs *rawSup) expectFatal(t *testing.T, seq int, cause string, errno int) statFrame {
+	t.Helper()
+	f := rs.expectStatSeq(t, statFatal, seq, 5*time.Second)
+	if f.Cause != cause || f.Errno != errno {
+		t.Fatalf("fatal frame = %+v, want cause %s errno %d", f, cause, errno)
+	}
+	return f
+}
+
+// writeRawCtrl writes a pre-encoded control line without touching rs.seq.
+func (rs *rawSup) writeRawCtrl(t *testing.T, line []byte) {
+	t.Helper()
+	if err := rs.ctrlW.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rs.ctrlW.Write(line); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (rs *rawSup) sendCtrl(t *testing.T, typ string, stop bool) {
 	t.Helper()
 	rs.seq++
@@ -214,15 +260,16 @@ func exitCodeOf(t *testing.T, err error) int {
 
 func TestSupervisorRawHappyPath(t *testing.T) {
 	rs := startRawSupervisor(t, fixtureWorkerConfig(t, "success", filepath.Join(t.TempDir(), "r")))
-	rs.expectStat(t, statReady, 5*time.Second)
+	// READY 1, STARTED 2, EXIT_OBSERVED 3, COMPLETE 4: one status sequence.
+	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
 	rs.sendCtrl(t, ctrlStart, false)
-	started := rs.expectStat(t, statStarted, 5*time.Second)
+	started := rs.expectStatSeq(t, statStarted, 2, 5*time.Second)
 	if started.Pid <= 1 {
 		t.Fatalf("started pid = %d", started.Pid)
 	}
-	rs.expectStat(t, statExitObserved, 5*time.Second)
+	rs.expectStatSeq(t, statExitObserved, 3, 5*time.Second)
 	rs.sendCtrl(t, ctrlFinalize, false)
-	complete := rs.expectStat(t, statComplete, 5*time.Second)
+	complete := rs.expectStatSeq(t, statComplete, 4, 5*time.Second)
 	if !complete.Reaped || !complete.Exited || complete.Code != 0 || complete.Echild {
 		t.Fatalf("complete = %+v", complete)
 	}
@@ -252,8 +299,9 @@ func TestSupervisorRawOrdinaryFailureMirror(t *testing.T) {
 }
 
 func TestSupervisorRawPreStartCancelAbortsCleanly(t *testing.T) {
-	rs := startRawSupervisor(t, fixtureWorkerConfig(t, "block", filepath.Join(t.TempDir(), "r")))
-	rs.expectStat(t, statReady, 5*time.Second)
+	ready := filepath.Join(t.TempDir(), "r")
+	rs := startRawSupervisor(t, fixtureWorkerConfig(t, "block", ready))
+	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
 	rs.sendCtrl(t, ctrlCancel, false)
 	// No started frame may follow: the supervisor exits owning nothing.
 	if f, ok := rs.readStat(300 * time.Millisecond); ok {
@@ -262,14 +310,15 @@ func TestSupervisorRawPreStartCancelAbortsCleanly(t *testing.T) {
 	if code := exitCodeOf(t, rs.waitExit(t)); code != 0 {
 		t.Fatalf("pre-start cancel exit = %d, want 0", code)
 	}
+	assertNoWorkerStart(t, ready)
 }
 
 func TestSupervisorRawStartFailed(t *testing.T) {
 	bad := &goSupConfig{Path: filepath.Join(t.TempDir(), "missing"), Argv: []string{"missing"}, Env: []string{}}
 	rs := startRawSupervisor(t, bad)
-	rs.expectStat(t, statReady, 5*time.Second)
+	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
 	rs.sendCtrl(t, ctrlStart, false)
-	f := rs.expectStat(t, statStartFailed, 5*time.Second)
+	f := rs.expectStatSeq(t, statStartFailed, 2, 5*time.Second)
 	if f.Errno == 0 {
 		t.Fatalf("start_failed without errno: %+v", f)
 	}
@@ -283,31 +332,43 @@ func TestSupervisorRawStartFailed(t *testing.T) {
 
 func TestSupervisorRawProtocolViolations(t *testing.T) {
 	cases := []struct {
-		name  string
-		frame func(seq int) any
+		name string
+		// line is the control line written after READY.
+		line func(t *testing.T) []byte
+		// detail is the exact detail field of the fatal diagnostic line.
+		detail string
 	}{
-		{"unknown-frame-type", func(seq int) any { return ctrlFrame{T: "bogus", S: seq} }},
-		{"wrong-state-finalize", func(seq int) any { return ctrlFrame{T: ctrlFinalize, S: seq} }},
-		{"duplicate-sequence", func(seq int) any { return ctrlFrame{T: ctrlStart, S: 2} }},
+		{name: "unknown-frame-type", line: rawCtrl(ctrlFrame{T: "bogus", S: 1}),
+			detail: `start-frame-type: bogus`},
+		// The decode error text is not pinned: the case pins its site.
+		{name: "malformed-json", line: func(*testing.T) []byte { return []byte("{not json\n") },
+			detail: `await-start: `},
+		{name: "wrong-state-finalize", line: rawCtrl(ctrlFrame{T: ctrlFinalize, S: 1}),
+			detail: `start-frame-type: finalize`},
+		// A START whose first frame carries sequence 2 is a gap, not a
+		// duplicate: the control sequence starts at 1.
+		{name: "start-first-frame-gap", line: rawCtrl(ctrlFrame{T: ctrlStart, S: 2}),
+			detail: `start-sequence: supervisor protocol violation: sequence 2, want 1`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rs := startRawSupervisor(t, fixtureWorkerConfig(t, "success", filepath.Join(t.TempDir(), "r")))
-			rs.expectStat(t, statReady, 5*time.Second)
-			rs.seq = 1 // force the sequence the case wants to send
-			line, err := encodeSupFrame(tc.frame(rs.seq))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := rs.ctrlW.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := rs.ctrlW.Write(line); err != nil {
-				t.Fatal(err)
-			}
-			rs.expectStat(t, statFatal, 5*time.Second)
+			ready := filepath.Join(t.TempDir(), "r")
+			var stderr bytes.Buffer
+			rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "block", ready), nil, nil, &stderr)
+			rs.expectStatSeq(t, statReady, 1, 5*time.Second)
+			rs.writeRawCtrl(t, tc.line(t))
+			// READY is sequence 1: the first post-READY FATAL is sequence 2
+			// on the same status pipe, and no worker is ever started.
+			rs.expectFatal(t, 2, goCauseProtocol, 0)
 			if code := exitCodeOf(t, rs.waitExit(t)); code != 126 {
 				t.Fatalf("%s exit = %d, want 126", tc.name, code)
+			}
+			assertNoWorkerStart(t, ready)
+			// The diagnostic names the phase (the START handshake) and the
+			// site, and shows that no worker exists yet.
+			want := `worker_started=false wait_requests=0 wait_returns=0 reaped=false worker_age=n/a stat_write_failed=false phase=start worker_exit=n/a detail="` + tc.detail
+			if !strings.Contains(stderr.String(), want) {
+				t.Fatalf("fatal diagnostic = %q, want it to contain %q", stderr.String(), want)
 			}
 		})
 	}
@@ -623,5 +684,316 @@ func TestGoSupervisorResidueZeroTolerance(t *testing.T) {
 	}
 	if n := goSupSpawned.Load(); n < 6 {
 		t.Fatalf("spawn counter = %d, want >= 6 (residue test must exercise real spawns)", n)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// FATAL sequence coverage. The status sequence is per status pipe: READY is
+// sequence 1, a FATAL before READY is sequence 1 (no session exists yet), and
+// every FATAL after READY continues the session sequence (2 after READY, 3
+// after STARTED, ...). The parent validates the sequence, so a FATAL that
+// restarts it is reported as a sequence violation ahead of the fatal cause.
+// ---------------------------------------------------------------------------
+
+// assertNoWorkerStart fails when the block fixture left its pidfile: the
+// fixture writes it first thing, so a present file means a worker was
+// started.
+func assertNoWorkerStart(t *testing.T, ready string) {
+	t.Helper()
+	if _, err := os.Stat(ready); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a worker was started although START was never accepted: %v", err)
+	}
+}
+
+// rawCtrl encodes a control frame with exactly the sequence the case wants
+// to send.
+func rawCtrl(f ctrlFrame) func(*testing.T) []byte {
+	return func(t *testing.T) []byte {
+		t.Helper()
+		line, err := encodeSupFrame(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return line
+	}
+}
+
+// TestSupervisorRawPreReadyFatalIsSequenceOne: a failure before READY has no
+// session yet, so the FATAL frame is the first frame on the status pipe.
+func TestSupervisorRawPreReadyFatalIsSequenceOne(t *testing.T) {
+	cfg := fixtureWorkerConfig(t, "block", filepath.Join(t.TempDir(), "r"))
+	var stderr bytes.Buffer
+	rs := startRawSupervisorOpt(t, cfg, nil, []byte("{not json"), &stderr)
+	rs.expectFatal(t, 1, goCauseProtocol, 0)
+	if code := exitCodeOf(t, rs.waitExit(t)); code != 126 {
+		t.Fatalf("pre-READY fatal exit = %d, want 126 (stderr %q)", code, stderr.String())
+	}
+	want := `stateripple: supervisor fatal: seq=1 cause=protocol errno=0 worker_started=false wait_requests=0 wait_returns=0 reaped=false worker_age=n/a stat_write_failed=false phase=pre-ready worker_exit=n/a detail=""`
+	if !strings.Contains(stderr.String(), want) {
+		t.Fatalf("fatal diagnostic = %q, want it to contain %q", stderr.String(), want)
+	}
+}
+
+// TestSupervisorRawEOFBeforeStartAbortsCleanly: the parent is gone before
+// START. The supervisor owns nothing, so it starts nothing, reports nothing
+// and exits cleanly.
+func TestSupervisorRawEOFBeforeStartAbortsCleanly(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "r")
+	rs := startRawSupervisor(t, fixtureWorkerConfig(t, "block", ready))
+	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
+	rs.ctrlW.Close()
+	if code := exitCodeOf(t, rs.waitExit(t)); code != 0 {
+		t.Fatalf("ctrl EOF before START exit = %d, want 0 (clean abort)", code)
+	}
+	if f, ok := rs.readStat(200 * time.Millisecond); ok {
+		t.Fatalf("unexpected frame after ctrl EOF: %+v", f)
+	}
+	assertNoWorkerStart(t, ready)
+}
+
+// TestSupervisorRawInvalidFrameAfterStartedIsFatalThree: once READY (1) and
+// STARTED (2) were sent, the serve loop reports a control-frame violation as
+// FATAL sequence 3 and exits 125 after stopping and reaping the worker.
+func TestSupervisorRawInvalidFrameAfterStartedIsFatalThree(t *testing.T) {
+	cases := []struct {
+		name string
+		line func(t *testing.T) []byte
+	}{
+		{"malformed-json", func(*testing.T) []byte { return []byte("{not json\n") }},
+		{"unknown-frame-type", rawCtrl(ctrlFrame{T: "bogus", S: 2})},
+		// Control sequence 1 was consumed by START: repeating it is a
+		// duplicate and skipping it is a gap, whatever the frame type.
+		{"duplicate-control-sequence", rawCtrl(ctrlFrame{T: ctrlCancel, S: 1})},
+		{"control-sequence-gap", rawCtrl(ctrlFrame{T: ctrlCancel, S: 3})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "block", filepath.Join(t.TempDir(), "r")), nil, nil, &stderr)
+			rs.expectStatSeq(t, statReady, 1, 5*time.Second)
+			rs.sendCtrl(t, ctrlStart, false)
+			started := rs.expectStatSeq(t, statStarted, 2, 5*time.Second)
+			rs.writeRawCtrl(t, tc.line(t))
+			rs.expectFatal(t, 3, goCauseProtocol, 0)
+			if code := exitCodeOf(t, rs.waitExit(t)); code != 125 {
+				t.Fatalf("%s exit = %d, want 125", tc.name, code)
+			}
+			awaitProcessStopped(t, started.Pid)
+			// The diagnostic line follows the frame on stderr, so it is read
+			// after the supervisor wait returned. The serve loop sends the
+			// frame before it stops and waits: the worker is started but not
+			// yet waited at that point.
+			want := `seq=3 cause=protocol errno=0 worker_started=true wait_requests=0 wait_returns=0 reaped=false worker_age=`
+			if !strings.Contains(stderr.String(), want) {
+				t.Fatalf("fatal diagnostic = %q, want it to contain %q", stderr.String(), want)
+			}
+			if want := `stat_write_failed=false phase=serve worker_exit=n/a detail=""`; !strings.Contains(stderr.String(), want) {
+				t.Fatalf("fatal diagnostic = %q, want it to contain %q", stderr.String(), want)
+			}
+		})
+	}
+}
+
+// TestSupervisorRawWorkerExitedBeforeGroupVerification drives the
+// exited-but-unreaped worker deterministically through the test-only fault
+// SR_F03_TEST_FAULT=exit-before-verify. The kernel semantics differ:
+//   - darwin: getpgid(2) on an exited-unreaped child fails with ESRCH, the
+//     group verification fails and the supervisor fails closed (126) after
+//     its single wait;
+//   - linux: a zombie keeps its process group, verification passes and the
+//     already-exited worker completes normally.
+//
+// Either way the worker is collected exactly once: the diagnostic line shows
+// one wait request and one return with the worker reaped.
+func TestSupervisorRawWorkerExitedBeforeGroupVerification(t *testing.T) {
+	var stderr bytes.Buffer
+	rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "success", filepath.Join(t.TempDir(), "r")),
+		[]string{supFaultEnv + "=exit-before-verify"}, nil, &stderr)
+	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
+	rs.sendCtrl(t, ctrlStart, false)
+	if runtime.GOOS == "darwin" {
+		rs.expectFatal(t, 2, goCauseInternal, int(syscall.ESRCH))
+		if code := exitCodeOf(t, rs.waitExit(t)); code != 126 {
+			t.Fatalf("group-verification fatal exit = %d, want 126", code)
+		}
+	} else {
+		started := rs.expectStatSeq(t, statStarted, 2, 5*time.Second)
+		if started.Pid <= 1 {
+			t.Fatalf("started pid = %d", started.Pid)
+		}
+		rs.expectStatSeq(t, statExitObserved, 3, 5*time.Second)
+		rs.sendCtrl(t, ctrlFinalize, false)
+		complete := rs.expectStatSeq(t, statComplete, 4, 5*time.Second)
+		if !complete.Reaped || !complete.Exited || complete.Code != 0 {
+			t.Fatalf("complete = %+v", complete)
+		}
+		if code := exitCodeOf(t, rs.waitExit(t)); code != 0 {
+			t.Fatalf("exit-before-verify exit = %d, want 0 (worker mirror)", code)
+		}
+	}
+	line := stderr.String()
+	if runtime.GOOS == "darwin" {
+		t.Logf("supervisor diagnostic: %s", strings.TrimSpace(line))
+		for _, want := range []string{
+			`stateripple: supervisor fatal: seq=2 cause=internal errno=3 worker_started=true wait_requests=1 wait_returns=1 reaped=true`,
+			`stat_write_failed=false phase=verify worker_exit=exited:0 detail="group-verify: pgid=`,
+			// pgid is the kernel's answer for an exited-unreaped child; the
+			// errno and the timing are what the root-cause triage needs.
+			` pgid_errno=3 start_to_verify=`,
+		} {
+			if !strings.Contains(line, want) {
+				t.Fatalf("fatal diagnostic = %q, want it to contain %q", line, want)
+			}
+		}
+	} else if line != "" {
+		t.Fatalf("supervisor stderr = %q, want empty on the normal path", line)
+	}
+}
+
+// awaitWorkerExitPending waits, without reaping, until the child's exit is
+// pending.
+func awaitWorkerExitPending(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if terminal, _ := pollGoExit(pid); terminal {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("worker %d did not exit within the bound", pid)
+}
+
+// TestSupervisorFatalExitWaitsOnce pins the session-level contract of a
+// post-READY fatal exit in-process, on the same order as the
+// group-verification failure path (stop, wait once, fatal exit): READY is
+// sequence 1, FATAL is sequence 2 with cause and errno intact, the exit code
+// is 126, the owner ledger shows exactly one wait request and one return
+// with the worker reaped, and a second wait request is refused.
+func TestSupervisorFatalExitWaitsOnce(t *testing.T) {
+	statR, statW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer statR.Close()
+	defer statW.Close()
+	s := &supSession{stat: statW, owner: newGoOwner()}
+	if err := s.sendStat(statFrame{T: statReady}); err != nil {
+		t.Fatal(err)
+	}
+	child := processFixture(t, context.Background(), "success", filepath.Join(t.TempDir(), "r"))
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s.owner.startSuccess()
+	s.wcmd = child
+	s.workerPid = child.Process.Pid
+	s.startedAt = time.Now()
+	awaitWorkerExitPending(t, s.workerPid)
+
+	s.groupStop()
+	_ = s.soleWaitAndReport()
+	if code := s.fatalExit(goCauseInternal, int(syscall.ESRCH)); code != 126 {
+		t.Fatalf("fatalExit = %d, want 126", code)
+	}
+	reader := newGoSupLineReader(statR, time.Second)
+	readFrame := func(want string) statFrame {
+		t.Helper()
+		line, rerr := reader.next()
+		if rerr != nil {
+			t.Fatalf("read %s: %v", want, rerr)
+		}
+		var f statFrame
+		if err := decodeSupFrame(line, &f); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	if f := readFrame("ready"); f.T != statReady || f.S != 1 {
+		t.Fatalf("first frame = %+v, want READY sequence 1", f)
+	}
+	f := readFrame("fatal")
+	if f.T != statFatal || f.S != 2 || f.Cause != goCauseInternal || f.Errno != int(syscall.ESRCH) {
+		t.Fatalf("fatal frame = %+v, want fatal sequence 2, cause internal, errno ESRCH", f)
+	}
+	if st := s.owner.snapshot(); st.WaitReqs != 1 || st.Returns != 1 || !st.Reaped {
+		t.Fatalf("owner ledger = %+v, want one wait request, one return, reaped", st)
+	}
+	again := s.owner.beginWait(goOwnerIdentity{
+		DirectChild: true, SoleOwner: true, OSWaitRight: true,
+		NotAlreadyReap: true, ReuseSafe: true, CmdConsistent: true,
+	})
+	if !errors.Is(again, errOwnerDuplicateWaitStart) {
+		t.Fatalf("second wait request = %v, want a duplicate-wait refusal", again)
+	}
+}
+
+// TestSupervisorFatalSeqStatic pins the sequence rule at the source level:
+// supervisorFatal (a fresh session, FATAL sequence 1) is called only inside
+// runSupervisor before READY is sent. From READY on, a fatal exit must go
+// through the session, whose status sequence READY already started.
+func TestSupervisorFatalSeqStatic(t *testing.T) {
+	src, err := os.ReadFile("go_process_supervisor_unix.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "go_process_supervisor_unix.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isIdent := func(e ast.Expr, name string) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == name
+	}
+	readyPos := token.NoPos
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "runSupervisor" || fn.Body == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "sendStat" || len(call.Args) != 1 {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.CompositeLit)
+			if !ok || len(lit.Elts) != 1 {
+				return true
+			}
+			kv, ok := lit.Elts[0].(*ast.KeyValueExpr)
+			if !ok || !isIdent(kv.Key, "T") || !isIdent(kv.Value, "statReady") {
+				return true
+			}
+			readyPos = call.Pos()
+			return true
+		})
+	}
+	if readyPos == token.NoPos {
+		t.Fatal("runSupervisor does not send READY")
+	}
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if !isIdent(call.Fun, "supervisorFatal") {
+				return true
+			}
+			if fn.Name.Name != "runSupervisor" || call.Pos() > readyPos {
+				t.Errorf("supervisorFatal at %s: a FATAL from READY on must continue the session sequence (fatalExit), not restart it",
+					fset.Position(call.Pos()))
+			}
+			return true
+		})
 	}
 }
