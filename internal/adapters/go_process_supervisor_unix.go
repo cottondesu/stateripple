@@ -24,9 +24,7 @@ const goSupPollSlice = 10 * time.Millisecond
 // supFaultEnv, when set in the supervisor's environment, forces the worker
 // exit observation used by serveLoop to fail in a controlled way. It exists
 // so tests can exercise the ECHILD and observer-error branches at runtime
-// (F03-IR-03 / RR-8); exit-before-verify parks the supervisor after the
-// worker start until the worker has exited (sequence diagnostics).
-// Production supervisors are spawned with the exact
+// (F03-IR-03 / RR-8). Production supervisors are spawned with the exact
 // three-entry environment built by supervisorRoleEnv, which never carries
 // this variable, so the fault injection is unreachable in production by
 // construction.
@@ -95,9 +93,6 @@ type supSession struct {
 	owner          *goOwner
 	wcmd           *exec.Cmd
 	workerPid      int
-	startedAt      time.Time // worker Start() returned; diagnostics only
-	phase          string    // diagnostics only: pre-ready | start | verify | serve
-	fatalDetail    string    // diagnostics only: bounded context of the FATAL frame
 	stopped        bool
 	terminalSeen   bool
 	cancelReceived bool
@@ -122,7 +117,7 @@ func runSupervisor(ctrl, stat *os.File) int {
 		errW.Close()
 		return supervisorFatal(stat, goCauseProtocol, 0)
 	}
-	s := &supSession{ctrl: ctrl, stat: stat, owner: newGoOwner(), phase: "start"}
+	s := &supSession{ctrl: ctrl, stat: stat, owner: newGoOwner()}
 	defer stat.Close()
 	if err := s.sendStat(statFrame{T: statReady}); err != nil {
 		outW.Close()
@@ -134,7 +129,6 @@ func runSupervisor(ctrl, stat *os.File) int {
 	if err != nil {
 		outW.Close()
 		errW.Close()
-		s.fatalDetail = "await-start: " + err.Error()
 		return s.fatalExit(goCauseProtocol, 0)
 	}
 	if eof {
@@ -145,7 +139,6 @@ func runSupervisor(ctrl, stat *os.File) int {
 	if aerr := s.ctrlSeq.accept(frame.S); aerr != nil {
 		outW.Close()
 		errW.Close()
-		s.fatalDetail = "start-sequence: " + aerr.Error()
 		return s.fatalExit(goCauseProtocol, 0)
 	}
 	if frame.T == ctrlCancel {
@@ -156,7 +149,6 @@ func runSupervisor(ctrl, stat *os.File) int {
 	if frame.T != ctrlStart {
 		outW.Close()
 		errW.Close()
-		s.fatalDetail = "start-frame-type: " + frame.T
 		return s.fatalExit(goCauseProtocol, 0)
 	}
 	// Spawn the worker in its own verified process group. The command is
@@ -193,24 +185,16 @@ func runSupervisor(ctrl, stat *os.File) int {
 	s.wcmd = wcmd
 	s.workerPid = wcmd.Process.Pid
 	goSupWorkers.Add(1)
-	s.startedAt = time.Now()
-	s.phase = "verify"
-	// Test-only parking (SR_F03_TEST_FAULT=exit-before-verify) so the
-	// verification below can be exercised against an exited-but-unreaped
-	// worker. Production spawns never carry the fault environment.
-	if os.Getenv(supFaultEnv) == "exit-before-verify" {
-		supTestParkedUntilWorkerExit(s.workerPid)
-	}
 	if pgid, gerr := syscall.Getpgid(s.workerPid); gerr != nil || pgid != s.workerPid {
 		// Group verification failed: stop what we own, wait once, fail.
+		s.groupStop()
+		s.soleWaitAndReport()
+		// errno carries the verification result on the status wire (0 when
+		// the pgid merely differs); the FATAL continues the session sequence.
 		errno := 0
 		if gerr != nil {
 			errno = int(errnoOf(gerr))
 		}
-		s.fatalDetail = fmt.Sprintf("group-verify: pgid=%d want=%d pgid_errno=%d start_to_verify=%s",
-			pgid, s.workerPid, errno, time.Since(s.startedAt).Round(time.Microsecond))
-		s.groupStop()
-		s.soleWaitAndReport()
 		return s.fatalExit(goCauseInternal, errno)
 	}
 	outW.Close()
@@ -225,7 +209,6 @@ func runSupervisor(ctrl, stat *os.File) int {
 
 // serveLoop polls the worker for terminal state while serving control frames.
 func (s *supSession) serveLoop() int {
-	s.phase = "serve"
 	for {
 		line, eof, err := s.ctrlWait(goSupPollSlice)
 		if err != nil {
@@ -555,76 +538,28 @@ func (s *supSession) sendStat(f statFrame) error {
 }
 
 func (s *supSession) fatalStat(cause string, errno int) {
-	// The FATAL frame goes out first: it is the fail-closed signal the
-	// parent waits for. The diagnostic line after it is best-effort and goes
-	// to the supervisor's stderr only (the parent discards it in normal builds
-	// and inherits it under the race detector). It carries the status
-	// sequence, the cause, the errno and the worker state: never arguments,
-	// environment values or the nonce. The phase, the exit class recorded
-	// by the worker's single Wait and a bounded detail string (control
-	// read error, frame type, group-verification result) are diagnostic
-	// only; the detail never carries configuration, arguments or env.
-	seq := s.statSeq + 1
-	sendFailed := s.sendStat(statFrame{T: statFatal, Cause: cause, Errno: errno}) != nil
-	age := "n/a"
-	if !s.startedAt.IsZero() {
-		age = time.Since(s.startedAt).Round(time.Microsecond).String()
-	}
-	// Before READY no owner exists yet; the ledger is reported as zero.
-	var waits, returns int
-	var reaped bool
-	if s.owner != nil {
-		st := s.owner.snapshot()
-		waits, returns, reaped = st.WaitReqs, st.Returns, st.Reaped
-	}
-	exitClass := "n/a"
-	if s.wcmd != nil && s.wcmd.ProcessState != nil {
-		exitClass = supExitClass(s.wcmd.ProcessState)
-	}
-	_, _ = fmt.Fprintf(os.Stderr, "stateripple: supervisor fatal: seq=%d cause=%s errno=%d worker_started=%t wait_requests=%d wait_returns=%d reaped=%t worker_age=%s stat_write_failed=%t phase=%s worker_exit=%s detail=%s\n",
-		seq, cause, errno, s.wcmd != nil, waits, returns, reaped, age, sendFailed,
-		s.phase, exitClass, supDiagText(s.fatalDetail))
+	_ = s.sendStat(statFrame{T: statFatal, Cause: cause, Errno: errno})
 }
 
 func (s *supSession) completeStat(f statFrame) {
 	_ = s.sendStat(f)
 }
 
-// fatalExit reports a fatal condition on the session's status stream and
-// returns the fatal exit code. From READY on, every FATAL frame
-// continues the session sequence (READY is 1, so the first FATAL after
-// it is 2). The parent validates the sequence and would otherwise
-// reject the frame as a protocol violation ahead of the fatal cause.
+// supervisorFatal reports a FATAL decided before the session exists. It is
+// the first frame on the status pipe and therefore carries sequence 1.
+func supervisorFatal(stat *os.File, cause string, errno int) int {
+	s := &supSession{stat: stat}
+	s.fatalStat(cause, errno)
+	return 126
+}
+
+// fatalExit reports a FATAL decided after READY on the live session, so the
+// frame continues the status sequence (sequence 2 during the START
+// handshake). It neither stops nor waits: a caller that owns a worker
+// stops and waits first. The report goes to the status pipe only.
 func (s *supSession) fatalExit(cause string, errno int) int {
 	s.fatalStat(cause, errno)
 	return 126
-}
-
-// supervisorFatal reports a fatal condition before any session exists: it
-// writes the first frame on the status pipe (sequence 1). It is valid for
-// pre-READY failures only; after READY the status sequence belongs to the
-// session and a fatal exit must go through (*supSession).fatalExit.
-func supervisorFatal(stat *os.File, cause string, errno int) int {
-	s := &supSession{stat: stat, phase: "pre-ready"}
-	s.fatalStat(cause, errno)
-	return 126
-}
-
-// supTestParkedUntilWorkerExit parks the supervisor, without reaping, until
-// the worker's exit is pending or the bound elapses, so the group
-// verification that follows runs against an exited-but-unreaped child. It
-// is reachable only through the test-fault environment
-// (SR_F03_TEST_FAULT=exit-before-verify), which production spawns never
-// carry.
-func supTestParkedUntilWorkerExit(pid int) {
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		terminal, _ := supObserveWorkerExit(pid)
-		if terminal {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
 }
 
 func errnoOf(err error) syscall.Errno {
@@ -642,29 +577,4 @@ func verifySupDescriptors() error {
 		}
 	}
 	return nil
-}
-
-// supExitClass summarises the exit status recorded by the worker's single
-// Wait. It reads that recorded state only and never touches a process ID.
-func supExitClass(ps *os.ProcessState) string {
-	if ws, ok := ps.Sys().(syscall.WaitStatus); ok {
-		switch {
-		case ws.Signaled():
-			return fmt.Sprintf("signaled:%d", ws.Signal())
-		case ws.Exited():
-			return fmt.Sprintf("exited:%d", ws.ExitStatus())
-		}
-	}
-	return "unknown"
-}
-
-// supDiagText bounds a diagnostic string and escapes anything that is not
-// printable text, so a garbled frame can put neither control characters nor
-// long content on the diagnostic line.
-func supDiagText(text string) string {
-	r := []rune(text)
-	if len(r) > 96 {
-		text = string(r[:96]) + "..."
-	}
-	return fmt.Sprintf("%q", text)
 }

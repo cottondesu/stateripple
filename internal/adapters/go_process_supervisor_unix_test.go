@@ -335,20 +335,13 @@ func TestSupervisorRawProtocolViolations(t *testing.T) {
 		name string
 		// line is the control line written after READY.
 		line func(t *testing.T) []byte
-		// detail is the exact detail field of the fatal diagnostic line.
-		detail string
 	}{
-		{name: "unknown-frame-type", line: rawCtrl(ctrlFrame{T: "bogus", S: 1}),
-			detail: `start-frame-type: bogus`},
-		// The decode error text is not pinned: the case pins its site.
-		{name: "malformed-json", line: func(*testing.T) []byte { return []byte("{not json\n") },
-			detail: `await-start: `},
-		{name: "wrong-state-finalize", line: rawCtrl(ctrlFrame{T: ctrlFinalize, S: 1}),
-			detail: `start-frame-type: finalize`},
+		{name: "unknown-frame-type", line: rawCtrl(ctrlFrame{T: "bogus", S: 1})},
+		{name: "malformed-json", line: func(*testing.T) []byte { return []byte("{not json\n") }},
+		{name: "wrong-state-finalize", line: rawCtrl(ctrlFrame{T: ctrlFinalize, S: 1})},
 		// A START whose first frame carries sequence 2 is a gap, not a
 		// duplicate: the control sequence starts at 1.
-		{name: "start-first-frame-gap", line: rawCtrl(ctrlFrame{T: ctrlStart, S: 2}),
-			detail: `start-sequence: supervisor protocol violation: sequence 2, want 1`},
+		{name: "start-first-frame-gap", line: rawCtrl(ctrlFrame{T: ctrlStart, S: 2})},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -364,11 +357,9 @@ func TestSupervisorRawProtocolViolations(t *testing.T) {
 				t.Fatalf("%s exit = %d, want 126", tc.name, code)
 			}
 			assertNoWorkerStart(t, ready)
-			// The diagnostic names the phase (the START handshake) and the
-			// site, and shows that no worker exists yet.
-			want := `worker_started=false wait_requests=0 wait_returns=0 reaped=false worker_age=n/a stat_write_failed=false phase=start worker_exit=n/a detail="` + tc.detail
-			if !strings.Contains(stderr.String(), want) {
-				t.Fatalf("fatal diagnostic = %q, want it to contain %q", stderr.String(), want)
+			// A FATAL is reported on the status pipe only.
+			if stderr.Len() != 0 {
+				t.Fatalf("supervisor stderr = %q, want empty", stderr.String())
 			}
 		})
 	}
@@ -728,9 +719,9 @@ func TestSupervisorRawPreReadyFatalIsSequenceOne(t *testing.T) {
 	if code := exitCodeOf(t, rs.waitExit(t)); code != 126 {
 		t.Fatalf("pre-READY fatal exit = %d, want 126 (stderr %q)", code, stderr.String())
 	}
-	want := `stateripple: supervisor fatal: seq=1 cause=protocol errno=0 worker_started=false wait_requests=0 wait_returns=0 reaped=false worker_age=n/a stat_write_failed=false phase=pre-ready worker_exit=n/a detail=""`
-	if !strings.Contains(stderr.String(), want) {
-		t.Fatalf("fatal diagnostic = %q, want it to contain %q", stderr.String(), want)
+	// A FATAL is reported on the status pipe only.
+	if stderr.Len() != 0 {
+		t.Fatalf("supervisor stderr = %q, want empty", stderr.String())
 	}
 }
 
@@ -779,74 +770,12 @@ func TestSupervisorRawInvalidFrameAfterStartedIsFatalThree(t *testing.T) {
 				t.Fatalf("%s exit = %d, want 125", tc.name, code)
 			}
 			awaitProcessStopped(t, started.Pid)
-			// The diagnostic line follows the frame on stderr, so it is read
-			// after the supervisor wait returned. The serve loop sends the
-			// frame before it stops and waits: the worker is started but not
-			// yet waited at that point.
-			want := `seq=3 cause=protocol errno=0 worker_started=true wait_requests=0 wait_returns=0 reaped=false worker_age=`
-			if !strings.Contains(stderr.String(), want) {
-				t.Fatalf("fatal diagnostic = %q, want it to contain %q", stderr.String(), want)
-			}
-			if want := `stat_write_failed=false phase=serve worker_exit=n/a detail=""`; !strings.Contains(stderr.String(), want) {
-				t.Fatalf("fatal diagnostic = %q, want it to contain %q", stderr.String(), want)
+			// A FATAL is reported on the status pipe only: the supervisor
+			// writes nothing to stderr once a session exists.
+			if stderr.Len() != 0 {
+				t.Fatalf("supervisor stderr = %q, want empty", stderr.String())
 			}
 		})
-	}
-}
-
-// TestSupervisorRawWorkerExitedBeforeGroupVerification drives the
-// exited-but-unreaped worker deterministically through the test-only fault
-// SR_F03_TEST_FAULT=exit-before-verify. The kernel semantics differ:
-//   - darwin: getpgid(2) on an exited-unreaped child fails with ESRCH, the
-//     group verification fails and the supervisor fails closed (126) after
-//     its single wait;
-//   - linux: a zombie keeps its process group, verification passes and the
-//     already-exited worker completes normally.
-//
-// Either way the worker is collected exactly once: the diagnostic line shows
-// one wait request and one return with the worker reaped.
-func TestSupervisorRawWorkerExitedBeforeGroupVerification(t *testing.T) {
-	var stderr bytes.Buffer
-	rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "success", filepath.Join(t.TempDir(), "r")),
-		[]string{supFaultEnv + "=exit-before-verify"}, nil, &stderr)
-	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
-	rs.sendCtrl(t, ctrlStart, false)
-	if runtime.GOOS == "darwin" {
-		rs.expectFatal(t, 2, goCauseInternal, int(syscall.ESRCH))
-		if code := exitCodeOf(t, rs.waitExit(t)); code != 126 {
-			t.Fatalf("group-verification fatal exit = %d, want 126", code)
-		}
-	} else {
-		started := rs.expectStatSeq(t, statStarted, 2, 5*time.Second)
-		if started.Pid <= 1 {
-			t.Fatalf("started pid = %d", started.Pid)
-		}
-		rs.expectStatSeq(t, statExitObserved, 3, 5*time.Second)
-		rs.sendCtrl(t, ctrlFinalize, false)
-		complete := rs.expectStatSeq(t, statComplete, 4, 5*time.Second)
-		if !complete.Reaped || !complete.Exited || complete.Code != 0 {
-			t.Fatalf("complete = %+v", complete)
-		}
-		if code := exitCodeOf(t, rs.waitExit(t)); code != 0 {
-			t.Fatalf("exit-before-verify exit = %d, want 0 (worker mirror)", code)
-		}
-	}
-	line := stderr.String()
-	if runtime.GOOS == "darwin" {
-		t.Logf("supervisor diagnostic: %s", strings.TrimSpace(line))
-		for _, want := range []string{
-			`stateripple: supervisor fatal: seq=2 cause=internal errno=3 worker_started=true wait_requests=1 wait_returns=1 reaped=true`,
-			`stat_write_failed=false phase=verify worker_exit=exited:0 detail="group-verify: pgid=`,
-			// pgid is the kernel's answer for an exited-unreaped child; the
-			// errno and the timing are what the root-cause triage needs.
-			` pgid_errno=3 start_to_verify=`,
-		} {
-			if !strings.Contains(line, want) {
-				t.Fatalf("fatal diagnostic = %q, want it to contain %q", line, want)
-			}
-		}
-	} else if line != "" {
-		t.Fatalf("supervisor stderr = %q, want empty on the normal path", line)
 	}
 }
 
@@ -888,7 +817,6 @@ func TestSupervisorFatalExitWaitsOnce(t *testing.T) {
 	s.owner.startSuccess()
 	s.wcmd = child
 	s.workerPid = child.Process.Pid
-	s.startedAt = time.Now()
 	awaitWorkerExitPending(t, s.workerPid)
 
 	s.groupStop()
@@ -995,5 +923,235 @@ func TestSupervisorFatalSeqStatic(t *testing.T) {
 			}
 			return true
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The kernel premise of the group verification, and the supervisor's
+// diagnostic-I/O boundary: a FATAL is reported on the status pipe only.
+// ---------------------------------------------------------------------------
+
+// TestSupervisorGroupVerifyKernelSemantics records the kernel premise behind
+// the supervisor's post-start group verification (syscall.Getpgid on the
+// worker right after its Start). A direct child that already exited but is
+// not reaped keeps its process group on Linux; on macOS getpgid(2) on the
+// same child fails with ESRCH. A failed verification therefore can mean
+// "the worker exited before the check ran" on macOS, and is a fatal
+// condition on both systems: the supervisor stops, waits once and exits
+// 126 (never a normal path).
+func TestSupervisorGroupVerifyKernelSemantics(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(bin, "-test.run=^TestGoProcessFixture$")
+	child.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=success")
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer child.Wait() // the single reap, on every path
+	pid := child.Process.Pid
+	awaitWorkerExitPending(t, pid)
+	pgid, gerr := syscall.Getpgid(pid)
+	if runtime.GOOS == "darwin" {
+		if !errors.Is(gerr, syscall.ESRCH) {
+			t.Fatalf("getpgid on an exited-unreaped child = %d, %v; want ESRCH", pgid, gerr)
+		}
+		return
+	}
+	if gerr != nil || pgid != pid {
+		t.Fatalf("getpgid on an exited-unreaped child = %d, %v; want %d, <nil>", pgid, gerr, pid)
+	}
+}
+
+// fatalExitBound bounds the wait for a supervisor exit after its FATAL
+// frame. The block fixture lives for four seconds and exits on its own, so
+// every bound below stays well inside that lifetime.
+const fatalExitBound = 1500 * time.Millisecond
+
+// startBlockWorker completes the handshake with the block fixture.
+func startBlockWorker(t *testing.T, rs *rawSup) statFrame {
+	t.Helper()
+	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
+	rs.sendCtrl(t, ctrlStart, false)
+	return rs.expectStatSeq(t, statStarted, 2, 5*time.Second)
+}
+
+// fullStderrPipe returns the write end of a pipe that is already full: a
+// child using it as stderr blocks on its first write.
+func fullStderrPipe(t *testing.T) *os.File {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	fd := int(w.Fd())
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		t.Fatal(err)
+	}
+	full := false
+	buf := make([]byte, 64*1024)
+	for i := 0; i < 16 && !full; i++ {
+		// Raw syscall on purpose: os.File.Write would park in the Go poller
+		// (waitWrite) instead of returning EAGAIN, and hang this test.
+		if _, err := syscall.Write(fd, buf); err != nil {
+			if !errors.Is(err, syscall.EAGAIN) {
+				t.Fatalf("prefill the stderr pipe: %v", err)
+			}
+			full = true
+		}
+	}
+	if !full {
+		t.Fatal("the stderr pipe did not fill within the write bound")
+	}
+	// The child inherits the same open file description: blocking again.
+	if err := syscall.SetNonblock(fd, false); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// exitCodeWithin waits at most d for the supervisor to exit. A supervisor
+// that keeps running after its FATAL frame never reached its stop and wait
+// path; one that died from a signal replaced its fatal exit status.
+func (rs *rawSup) exitCodeWithin(t *testing.T, d time.Duration) int {
+	t.Helper()
+	rs.waited = true
+	done := make(chan error, 1)
+	go func() { done <- rs.cmd.Wait() }()
+	select {
+	case err := <-done:
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ee.ExitCode() < 0 {
+			t.Fatalf("supervisor ended with %q, want its fatal exit status", ee.ProcessState.String())
+		}
+		return exitCodeOf(t, err)
+	case <-time.After(d):
+		_ = rs.cmd.Process.Kill()
+		<-done
+		t.Fatalf("supervisor still running %s after its FATAL frame: it did not reach its stop and wait path", d)
+		return -1
+	}
+}
+
+// assertWorkerStoppedSoon fails when the worker is still running shortly
+// after the supervisor exited: the supervisor stops and reaps it before it
+// leaves.
+func assertWorkerStoppedSoon(t *testing.T, pid int) {
+	t.Helper()
+	if !processStoppedWithin(pid, fatalExitBound) {
+		t.Fatalf("worker %d still running %s after the fatal exit", pid, fatalExitBound)
+	}
+}
+
+// TestSupervisorRawFatalWithFullStderrPipeStopsWorker: a serve-loop FATAL
+// with a live worker while the supervisor's stderr is a full pipe. A write
+// to that stderr blocks forever, so the FATAL must travel on the status
+// pipe only: the supervisor stops and reaps the worker and exits 125.
+func TestSupervisorRawFatalWithFullStderrPipeStopsWorker(t *testing.T) {
+	stderr := fullStderrPipe(t)
+	t.Cleanup(func() { _ = stderr.Close() })
+	rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "block", filepath.Join(t.TempDir(), "r")), nil, nil, stderr)
+	started := startBlockWorker(t, rs)
+	rs.writeRawCtrl(t, []byte("{not json\n"))
+	rs.expectFatal(t, 3, goCauseProtocol, 0)
+	if code := rs.exitCodeWithin(t, fatalExitBound); code != 125 {
+		t.Fatalf("exit = %d, want 125 with a full stderr pipe", code)
+	}
+	assertWorkerStoppedSoon(t, started.Pid)
+}
+
+// TestSupervisorRawFatalWithBrokenStderrPipeStopsWorker: the same FATAL
+// while the stderr pipe has no reader. A write to that stderr raises
+// SIGPIPE and kills the supervisor before it could stop the worker, so the
+// FATAL must travel on the status pipe only.
+func TestSupervisorRawFatalWithBrokenStderrPipeStopsWorker(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "block", filepath.Join(t.TempDir(), "r")), nil, nil, w)
+	started := startBlockWorker(t, rs)
+	r.Close() // no reader is left for the supervisor's stderr
+	rs.writeRawCtrl(t, []byte("{not json\n"))
+	rs.expectFatal(t, 3, goCauseProtocol, 0)
+	if code := rs.exitCodeWithin(t, fatalExitBound); code != 125 {
+		t.Fatalf("exit = %d, want 125 with a broken stderr pipe", code)
+	}
+	assertWorkerStoppedSoon(t, started.Pid)
+}
+
+// TestSupervisorRawFatalWithBrokenStderrPipeKeepsExitStatus: a handshake
+// FATAL (sequence 2) keeps its exit status 126 while the stderr pipe has no
+// reader.
+func TestSupervisorRawFatalWithBrokenStderrPipeKeepsExitStatus(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "r")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "block", ready), nil, nil, w)
+	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
+	r.Close()
+	rs.writeRawCtrl(t, rawCtrl(ctrlFrame{T: ctrlFinalize, S: 1})(t))
+	rs.expectFatal(t, 2, goCauseProtocol, 0)
+	if code := rs.exitCodeWithin(t, fatalExitBound); code != 126 {
+		t.Fatalf("exit = %d, want 126 with a broken stderr pipe", code)
+	}
+	assertNoWorkerStart(t, ready)
+}
+
+// TestSupervisorStderrStatic pins the diagnostic-I/O boundary of the
+// supervisor at the source level: the only place the supervisor role may
+// write to stderr is the activation refusal in RunSupervisorRole, before
+// READY and before any worker exists. Every later FATAL is reported on the
+// status pipe only - a stderr write there could block on a full pipe or
+// kill the supervisor with SIGPIPE before it stops and reaps its worker.
+func TestSupervisorStderrStatic(t *testing.T) {
+	src, err := os.ReadFile("go_process_supervisor_unix.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "go_process_supervisor_unix.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isIdent := func(e ast.Expr, name string) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == name
+	}
+	var bad []string
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil || fn.Name.Name == "RunSupervisorRole" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch e := n.(type) {
+			case *ast.SelectorExpr:
+				if isIdent(e.X, "os") && e.Sel.Name == "Stderr" {
+					bad = append(bad, fset.Position(e.Pos()).String()+": os.Stderr in "+fn.Name.Name)
+				}
+			case *ast.CallExpr:
+				if sel, ok := e.Fun.(*ast.SelectorExpr); ok && isIdent(sel.X, "fmt") && strings.HasPrefix(sel.Sel.Name, "Fprint") {
+					bad = append(bad, fset.Position(e.Pos()).String()+": fmt."+sel.Sel.Name+" in "+fn.Name.Name)
+				}
+			}
+			return true
+		})
+	}
+	for _, imp := range file.Imports {
+		path := strings.Trim(imp.Path.Value, `"`)
+		if path == "log" || path == "log/slog" {
+			bad = append(bad, "import "+path+" in the supervisor")
+		}
+	}
+	if len(bad) != 0 {
+		t.Fatalf("supervisor diagnostic I/O outside RunSupervisorRole:\n%s", strings.Join(bad, "\n"))
 	}
 }

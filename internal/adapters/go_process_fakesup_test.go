@@ -5,10 +5,12 @@ package adapters
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -383,4 +385,112 @@ func TestGoProcessFakeSupStatusSequenceAfterStarted(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Parent-side observation of supervisor status frames (test hook).
+// ---------------------------------------------------------------------------
+
+// supFatalCauseCode keeps a printed cause to the protocol's own constants.
+func supFatalCauseCode(cause string) string {
+	switch cause {
+	case goCauseECHILD, goCauseObserver, goCauseIPC, goCauseProtocol, goCauseInternal:
+		return cause
+	}
+	return "other"
+}
+
+// formatSupFatalLine renders a FATAL status frame for the test log. Only
+// fatal frames are rendered, and only with numbers and the protocol's own
+// words: never frame text, arguments or environment values.
+func formatSupFatalLine(f statFrame, seqErr error) string {
+	if f.T != statFatal {
+		return ""
+	}
+	state := "yes"
+	if seqErr != nil {
+		state = "no"
+	}
+	return fmt.Sprintf("sup-fatal-frame: s=%d cause=%s errno=%d accepted=%s", f.S, supFatalCauseCode(f.Cause), f.Errno, state)
+}
+
+// printSupFatalFrame is the test-only default of testHookSupFrame: one line
+// per FATAL frame on the test binary's stderr, so a fatal supervisor
+// decision - its sequence, its cause and the errno that carries the group
+// verification result - survives in the test output and in a preserved
+// first-failure stream. The parent writes the line; the supervisor itself
+// never writes to stderr once a session exists.
+func printSupFatalFrame(f statFrame, seqErr error) {
+	if line := formatSupFatalLine(f, seqErr); line != "" {
+		fmt.Fprintln(os.Stderr, line)
+	}
+}
+
+func init() { testHookSupFrame = printSupFatalFrame }
+
+// TestGoProcessFakeSupFrameHookObservesFatalFrames pins the parent-side
+// seam: the status reader hands every decoded frame to testHookSupFrame,
+// accepted or rejected by the sequence check, before the run loop acts on
+// it. The default hook renders FATAL frames only, with fixed words.
+func TestGoProcessFakeSupFrameHookObservesFatalFrames(t *testing.T) {
+	cases := []struct {
+		name  string
+		fatal statFrame
+		seen  string
+	}{
+		{
+			name:  "accepted-fatal-keeps-its-cause-and-errno",
+			fatal: statFrame{T: statFatal, S: 2, Cause: goCauseInternal, Errno: int(syscall.ESRCH)},
+			seen:  "ready/1/accepted fatal/2/accepted sup-fatal-frame: s=2 cause=internal errno=3 accepted=yes",
+		},
+		{
+			name:  "rejected-fatal-is-reported-with-its-sequence-error",
+			fatal: statFrame{T: statFatal, S: 1, Cause: goCauseIPC},
+			seen:  "ready/1/accepted fatal/1/rejected sup-fatal-frame: s=1 cause=ipc errno=0 accepted=no",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := startFakeSup(t)
+			var mu sync.Mutex
+			var seen []string
+			orig := testHookSupFrame
+			testHookSupFrame = func(fr statFrame, seqErr error) {
+				state := "accepted"
+				if seqErr != nil {
+					state = "rejected"
+				}
+				line := formatSupFatalLine(fr, seqErr)
+				mu.Lock()
+				defer mu.Unlock()
+				seen = append(seen, fmt.Sprintf("%s/%d/%s", fr.T, fr.S, state))
+				if line != "" {
+					seen = append(seen, line)
+				}
+			}
+			t.Cleanup(func() { testHookSupFrame = orig })
+			f.sendRaw(statFrame{T: statReady, S: 1})
+			f.sendRaw(tc.fatal)
+			err := f.finish(context.Background())
+			var geo *goExecutionError
+			if !errors.As(err, &geo) {
+				t.Fatalf("err = %v (%T), want fatal goExecutionError", err, err)
+			}
+			mu.Lock()
+			got := strings.Join(seen, " ")
+			mu.Unlock()
+			if got != tc.seen {
+				t.Fatalf("hook observed %q, want %q", got, tc.seen)
+			}
+		})
+	}
+	t.Run("non-fatal-frames-and-unknown-causes-print-no-input-text", func(t *testing.T) {
+		if got := formatSupFatalLine(statFrame{T: statReady, S: 1}, nil); got != "" {
+			t.Fatalf("non-fatal frame rendered %q, want nothing", got)
+		}
+		got := formatSupFatalLine(statFrame{T: statFatal, S: 2, Cause: "arbitrary text"}, nil)
+		if want := "sup-fatal-frame: s=2 cause=other errno=0 accepted=yes"; got != want {
+			t.Fatalf("unknown cause rendered %q, want %q", got, want)
+		}
+	})
 }
