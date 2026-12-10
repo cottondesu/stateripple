@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -974,6 +975,48 @@ func TestSupervisorGroupVerifyKernelSemantics(t *testing.T) {
 // every bound below stays well inside that lifetime.
 const fatalExitBound = 1500 * time.Millisecond
 
+// reapBound bounds the wait for the supervisor's hold after the group
+// verification and for the group member's death. The overlaid
+// supervisor holds its FATAL far longer, so a skipped wait cannot pass
+// by timing out.
+const reapBound = 5 * time.Second
+
+// awaitFile waits until path exists.
+func awaitFile(path string, budget time.Duration) bool {
+	until := time.Now().Add(budget)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return true
+		}
+		if !time.Now().Before(until) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// processEntryExists reports whether the process entry of pid still
+// exists, including a zombie that nobody has reaped yet: /proc keeps
+// the entry of a zombie on linux, and on darwin kill(pid, 0) still
+// finds it.
+func processEntryExists(pid int) bool {
+	if runtime.GOOS == "linux" {
+		_, err := os.Stat("/proc/" + strconv.Itoa(pid))
+		return err == nil
+	}
+	return syscall.Kill(pid, 0) == nil
+}
+
+// killGroupIfPresent stops the worker's group only while there is
+// positive evidence that it still exists: the worker's entry (alive or
+// unreaped) or a running group member. A numeric group id alone never
+// triggers a signal.
+func killGroupIfPresent(leader, member int) {
+	if processEntryExists(leader) || (member > 0 && processRunning(member)) {
+		syscall.Kill(-leader, syscall.SIGKILL)
+	}
+}
+
 // startBlockWorker completes the handshake with the block fixture.
 func startBlockWorker(t *testing.T, rs *rawSup) statFrame {
 	t.Helper()
@@ -1130,6 +1173,17 @@ func TestSupervisorStderrStatic(t *testing.T) {
 		id, ok := e.(*ast.Ident)
 		return ok && id.Name == name
 	}
+	// Parentheses are not part of a call: (println)(x) writes to stderr
+	// exactly like println(x).
+	unparen := func(e ast.Expr) ast.Expr {
+		for {
+			p, ok := e.(*ast.ParenExpr)
+			if !ok {
+				return e
+			}
+			e = p.X
+		}
+	}
 	var bad []string
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -1139,16 +1193,16 @@ func TestSupervisorStderrStatic(t *testing.T) {
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			switch e := n.(type) {
 			case *ast.SelectorExpr:
-				if isIdent(e.X, "os") && e.Sel.Name == "Stderr" {
+				if isIdent(unparen(e.X), "os") && e.Sel.Name == "Stderr" {
 					bad = append(bad, fset.Position(e.Pos()).String()+": os.Stderr in "+fn.Name.Name)
 				}
 			case *ast.CallExpr:
-				if sel, ok := e.Fun.(*ast.SelectorExpr); ok && isIdent(sel.X, "fmt") && strings.HasPrefix(sel.Sel.Name, "Fprint") {
+				if sel, ok := unparen(e.Fun).(*ast.SelectorExpr); ok && isIdent(unparen(sel.X), "fmt") && strings.HasPrefix(sel.Sel.Name, "Fprint") {
 					bad = append(bad, fset.Position(e.Pos()).String()+": fmt."+sel.Sel.Name+" in "+fn.Name.Name)
 				}
 				// The built-ins write straight to stderr, and a panic unwinds
 				// through the stop and wait path.
-				if id, ok := e.Fun.(*ast.Ident); ok && (id.Name == "print" || id.Name == "println" || id.Name == "panic") {
+				if id, ok := unparen(e.Fun).(*ast.Ident); ok && (id.Name == "print" || id.Name == "println" || id.Name == "panic") {
 					bad = append(bad, fset.Position(e.Pos()).String()+": "+id.Name+" in "+fn.Name.Name)
 				}
 			}
@@ -1175,6 +1229,10 @@ var rawSupervisorBinary string
 // the worker's process group after Start returned.
 const groupVerifyAnchor = "\tif pgid, gerr := syscall.Getpgid(s.workerPid); gerr != nil || pgid != s.workerPid {"
 
+// groupVerifyExitAnchor is the FATAL return of the group-verification
+// branch in the supervisor source.
+const groupVerifyExitAnchor = "\t\treturn s.fatalExit(goCauseInternal, errno)\n"
+
 // buildOverlaidSupervisor compiles this package's test binary with one change
 // that exists only in a temporary copy of the supervisor source: between the
 // worker Start and the group verification the supervisor parks until the
@@ -1183,6 +1241,11 @@ const groupVerifyAnchor = "\tif pgid, gerr := syscall.Getpgid(s.workerPid); gerr
 // exists only to make the real group-verification failure branch reachable
 // deterministically. The anchor must be found exactly once, so a moved or
 // rewritten branch fails the test instead of leaving it vacuous.
+// After the branch's stop and wait the copy writes the file named by
+// SR_TEST_FATAL_HOLDING and holds its fatal exit until the file named
+// by SR_TEST_FATAL_RELEASE exists, so a test observes the worker after
+// that wait while the supervisor is still alive. Neither change
+// reaches the repository source or a product binary.
 func buildOverlaidSupervisor(t *testing.T) string {
 	t.Helper()
 	src, err := os.ReadFile("go_process_supervisor_unix.go")
@@ -1194,12 +1257,27 @@ func buildOverlaidSupervisor(t *testing.T) string {
 	}
 	park := "\t// TEST OVERLAY ONLY: park until the worker's exit is pending.\n" +
 		"\tfor i := 0; i < 5000; i++ {\n" +
-		"\t\tif pending, _ := pollGoExit(s.workerPid); pending {\n" +
+		"\t\tpending, perr := pollGoExit(s.workerPid)\n" +
+		"\t\tif pending || perr != nil {\n" +
 		"\t\t\tbreak\n" +
 		"\t\t}\n" +
 		"\t\ttime.Sleep(time.Millisecond)\n" +
 		"\t}\n"
 	overlaid := bytes.Replace(src, []byte(groupVerifyAnchor), []byte(park+groupVerifyAnchor), 1)
+	if bytes.Count(src, []byte(groupVerifyExitAnchor)) != 1 {
+		t.Fatal("group verification exit anchor not found exactly once in go_process_supervisor_unix.go")
+	}
+	hold := "\t\t// TEST OVERLAY ONLY: report that the branch has passed its stop and\n" +
+		"\t\t// wait, then hold the fatal exit until the test releases it, so the\n" +
+		"\t\t// test observes the worker while the supervisor lives.\n" +
+		"\t\t_ = os.WriteFile(os.Getenv(\"SR_TEST_FATAL_HOLDING\"), []byte(\"1\"), 0o600)\n" +
+		"\t\tfor i := 0; i < 10000; i++ {\n" +
+		"\t\t\tif _, rerr := os.Stat(os.Getenv(\"SR_TEST_FATAL_RELEASE\")); rerr == nil {\n" +
+		"\t\t\t\tbreak\n" +
+		"\t\t\t}\n" +
+		"\t\t\ttime.Sleep(2 * time.Millisecond)\n" +
+		"\t\t}\n"
+	overlaid = bytes.Replace(overlaid, []byte(groupVerifyExitAnchor), []byte(hold+groupVerifyExitAnchor), 1)
 	srcAbs, err := filepath.Abs("go_process_supervisor_unix.go")
 	if err != nil {
 		t.Fatal(err)
@@ -1249,33 +1327,50 @@ func buildOverlaidSupervisor(t *testing.T) string {
 // and wait once before that, and exit 126. On linux getpgid succeeds for an
 // exited, unreaped child, so the normal path must run instead. The repository
 // source is unchanged; only the supervisor binary of this test is overlaid.
+// The overlay also holds the supervisor after that wait until the test
+// releases it, so the test observes the reap and the stop before the FATAL.
 func TestSupervisorRawGroupVerifyFailureIsFatalOnTheSessionSequence(t *testing.T) {
 	rawSupervisorBinary = buildOverlaidSupervisor(t)
 	t.Cleanup(func() { rawSupervisorBinary = "" })
 	ready := filepath.Join(t.TempDir(), "r")
 	var stderr bytes.Buffer
-	rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "tree-ready", ready), nil, nil, &stderr)
+	release := filepath.Join(t.TempDir(), "release")
+	holding := filepath.Join(t.TempDir(), "holding")
+	rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "tree-ready", ready), []string{"SR_TEST_FATAL_RELEASE=" + release, "SR_TEST_FATAL_HOLDING=" + holding}, nil, &stderr)
 	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
 	rs.sendCtrl(t, ctrlStart, false)
 	worker, group := readyProcess(t, ready)
+	t.Cleanup(func() { killGroupIfPresent(worker, 0) })
 	child, childGroup := readyProcess(t, ready+".child")
+	t.Cleanup(func() { killGroupIfPresent(worker, child) })
 	if group != worker || childGroup != worker {
 		t.Fatalf("worker %d (group %d) and its descendant %d (group %d) must share the worker's group", worker, group, child, childGroup)
 	}
-	t.Cleanup(func() {
-		if processRunning(child) {
-			syscall.Kill(-worker, syscall.SIGKILL)
-		}
-	})
 	if runtime.GOOS == "darwin" {
+		// The overlay parks the supervisor until the worker has exited, so
+		// getpgid fails and the real branch runs; it reports when the branch
+		// has passed its stop and wait and holds its FATAL.
+		if !awaitFile(holding, reapBound) {
+			t.Fatalf("the supervisor did not reach the hold after the group verification within %s", reapBound)
+		}
+		// The supervisor is alive and has not reported its FATAL, so only
+		// its wait can have made the worker's entry disappear: a worker
+		// that is still unreaped means the branch did not wait.
+		if processEntryExists(worker) {
+			t.Fatalf("worker %d is still unreaped while the supervisor holds its FATAL: the branch skipped the wait", worker)
+		}
+		// The stop ran before that wait: the group member is dead already,
+		// although it would otherwise live for a minute.
+		if !processStoppedWithin(child, reapBound) {
+			t.Fatalf("group member %d is alive after the worker was reaped: the stop did not run before the wait", child)
+		}
+		// Only now let the supervisor report its FATAL and exit.
+		if err := os.WriteFile(release, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		rs.expectFatal(t, 2, goCauseInternal, int(syscall.ESRCH))
 		if code := rs.exitCodeWithin(t, fatalExitBound); code != 126 {
 			t.Fatalf("supervisor exit = %d, want 126", code)
-		}
-		// The stop ran before the FATAL was reported: the group member is
-		// gone, although it would otherwise live for four seconds.
-		if !processStoppedWithin(child, fatalExitBound) {
-			t.Fatalf("group member %d survived the group verification failure: the stop did not run", child)
 		}
 	} else {
 		started := rs.expectStatSeq(t, statStarted, 2, 5*time.Second)
@@ -1299,6 +1394,8 @@ func TestSupervisorRawGroupVerifyFailureIsFatalOnTheSessionSequence(t *testing.T
 // the cause internal and the errno of the failed getpgid. The guard fails when
 // one of the steps is removed or reordered, when the errno no longer comes
 // from the getpgid error, or when the branch goes back to a fresh session.
+// The stop and the wait must be plain statements of the branch body: a
+// conditional or uncalled copy does not satisfy the guard.
 func TestSupervisorGroupVerifyStatic(t *testing.T) {
 	src, err := os.ReadFile("go_process_supervisor_unix.go")
 	if err != nil {
@@ -1346,32 +1443,58 @@ func TestSupervisorGroupVerifyStatic(t *testing.T) {
 	if branch == nil {
 		t.Fatal("group verification branch not found in runSupervisor")
 	}
-	var order []string
-	var fatalArgs []ast.Expr
-	ast.Inspect(branch.Body, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
+	// The branch must stop and wait unconditionally. Both are plain
+	// statements of the branch body, in that order, and the body is exactly
+	// the five statements below: a call moved into a condition, a switch or
+	// a closure, a second copy, or a discarded errno no longer matches.
+	body := branch.Body.List
+	shape := func() string {
+		var parts []string
+		for _, stmt := range body {
+			parts = append(parts, strings.Join(strings.Fields(text(stmt)), " "))
 		}
-		switch name := callName(call.Fun); name {
-		case "s.groupStop", "s.soleWaitAndReport", "s.fatalExit", "supervisorFatal":
-			order = append(order, name)
-			if name == "s.fatalExit" {
-				fatalArgs = call.Args
-			}
-		case "errnoOf":
-			if len(call.Args) != 1 || !isIdent(call.Args[0], "gerr") {
-				t.Errorf("group verification: errnoOf argument is not the getpgid error (%s)", text(call))
-			}
-			order = append(order, name)
-		}
-		return true
-	})
-	want := []string{"s.groupStop", "s.soleWaitAndReport", "errnoOf", "s.fatalExit"}
-	if strings.Join(order, ",") != strings.Join(want, ",") {
-		t.Fatalf("group verification failure branch = [%s], want [%s]", strings.Join(order, ", "), strings.Join(want, ", "))
+		return strings.Join(parts, " | ")
 	}
-	if len(fatalArgs) != 2 || !isIdent(fatalArgs[0], "goCauseInternal") || !isIdent(fatalArgs[1], "errno") {
-		t.Fatalf("group verification FATAL must be fatalExit(goCauseInternal, errno), got %s", strings.TrimSpace(text(branch.Body)))
+	want := []string{
+		"s.groupStop()",
+		"s.soleWaitAndReport()",
+		"errno := 0",
+		"if gerr != nil { errno = int(errnoOf(gerr)) }",
+		"return s.fatalExit(goCauseInternal, errno)",
+	}
+	if branch.Else != nil {
+		t.Fatalf("group verification branch must not have an else: %s", shape())
+	}
+	if len(body) != len(want) {
+		t.Fatalf("group verification failure branch has %d statements, want %d: %s", len(body), len(want), shape())
+	}
+	for i, stmt := range body {
+		if got := strings.Join(strings.Fields(text(stmt)), " "); got != want[i] {
+			t.Fatalf("group verification statement %d = %q, want %q (branch: %s)", i+1, got, want[i], shape())
+		}
+	}
+	// The stop and the wait are plain calls of the session, and the FATAL
+	// carries the errno that the getpgid error produced.
+	direct := func(stmt ast.Stmt) *ast.CallExpr {
+		expr, ok := stmt.(*ast.ExprStmt)
+		if !ok {
+			return nil
+		}
+		call, _ := expr.X.(*ast.CallExpr)
+		return call
+	}
+	if call := direct(body[0]); call == nil || len(call.Args) != 0 || callName(call.Fun) != "s.groupStop" {
+		t.Fatalf("group verification must stop first with a plain s.groupStop()")
+	}
+	if call := direct(body[1]); call == nil || len(call.Args) != 0 || callName(call.Fun) != "s.soleWaitAndReport" {
+		t.Fatalf("group verification must wait once with a plain s.soleWaitAndReport()")
+	}
+	ret, ok := body[4].(*ast.ReturnStmt)
+	if !ok || len(ret.Results) != 1 {
+		t.Fatalf("group verification must end with return s.fatalExit(goCauseInternal, errno)")
+	}
+	call, _ := ret.Results[0].(*ast.CallExpr)
+	if call == nil || len(call.Args) != 2 || !isIdent(call.Args[0], "goCauseInternal") || !isIdent(call.Args[1], "errno") {
+		t.Fatalf("group verification must end with return s.fatalExit(goCauseInternal, errno)")
 	}
 }

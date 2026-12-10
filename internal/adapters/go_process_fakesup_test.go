@@ -420,8 +420,27 @@ func formatSupFatalLine(f statFrame, seqErr error) string {
 // verification result - survives in the test output and in a preserved
 // first-failure stream. The parent writes the line; the supervisor itself
 // never writes to stderr once a session exists.
+// supFatalSeen records every frame the default hook observed, guarded by
+// a mutex: the status reader goroutine calls the hook, so tests read this
+// record instead of replacing the hook while a reader may still run.
+var supFatalSeen = struct {
+	sync.Mutex
+	lines []string
+}{}
+
 func printSupFatalFrame(f statFrame, seqErr error) {
-	if line := formatSupFatalLine(f, seqErr); line != "" {
+	line := formatSupFatalLine(f, seqErr)
+	state := "accepted"
+	if seqErr != nil {
+		state = "rejected"
+	}
+	supFatalSeen.Lock()
+	supFatalSeen.lines = append(supFatalSeen.lines, fmt.Sprintf("%s/%d/%s", f.T, f.S, state))
+	if line != "" {
+		supFatalSeen.lines[len(supFatalSeen.lines)-1] += " " + line
+	}
+	supFatalSeen.Unlock()
+	if line != "" {
 		fmt.Fprintln(os.Stderr, line)
 	}
 }
@@ -452,23 +471,13 @@ func TestGoProcessFakeSupFrameHookObservesFatalFrames(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := startFakeSup(t)
-			var mu sync.Mutex
-			var seen []string
-			orig := testHookSupFrame
-			testHookSupFrame = func(fr statFrame, seqErr error) {
-				state := "accepted"
-				if seqErr != nil {
-					state = "rejected"
-				}
-				line := formatSupFatalLine(fr, seqErr)
-				mu.Lock()
-				defer mu.Unlock()
-				seen = append(seen, fmt.Sprintf("%s/%d/%s", fr.T, fr.S, state))
-				if line != "" {
-					seen = append(seen, line)
-				}
-			}
-			t.Cleanup(func() { testHookSupFrame = orig })
+			// The hook itself stays installed; only its record is reset.
+
+			supFatalSeen.Lock()
+
+			supFatalSeen.lines = nil
+
+			supFatalSeen.Unlock()
 			f.sendRaw(statFrame{T: statReady, S: 1})
 			f.sendRaw(tc.fatal)
 			err := f.finish(context.Background())
@@ -476,9 +485,9 @@ func TestGoProcessFakeSupFrameHookObservesFatalFrames(t *testing.T) {
 			if !errors.As(err, &geo) {
 				t.Fatalf("err = %v (%T), want fatal goExecutionError", err, err)
 			}
-			mu.Lock()
-			got := strings.Join(seen, " ")
-			mu.Unlock()
+			supFatalSeen.Lock()
+			got := strings.Join(supFatalSeen.lines, " ")
+			supFatalSeen.Unlock()
 			if got != tc.seen {
 				t.Fatalf("hook observed %q, want %q", got, tc.seen)
 			}
