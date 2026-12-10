@@ -68,6 +68,26 @@ func TestGoProcessFixture(t *testing.T) {
 			os.Exit(0)
 		}
 	}
+	if mode == "tree-ready" {
+		// A worker that leaves a live descendant in its own process group
+		// and exits at once: the descendant survives only for as long as
+		// nobody stops the group.
+		child := exec.Command(os.Args[0], "-test.run=^TestGoProcessFixture$")
+		child.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=block", "STATERIPPLE_PROCESS_READY="+ready+".child")
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		readyProcess(t, ready+".child")
+		group, err := syscall.Getpgid(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ready, []byte(fmt.Sprintf("%d %d", os.Getpid(), group)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(0)
+	}
 	group, err := syscall.Getpgid(os.Getpid())
 	if err != nil {
 		t.Fatal(err)
