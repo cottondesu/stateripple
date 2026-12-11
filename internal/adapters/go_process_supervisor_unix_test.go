@@ -48,6 +48,10 @@ type rawSup struct {
 	teardownOnce sync.Once
 	done         chan struct{}
 	waitErr      error
+	// releasePaths are written before the teardown ends the supervisor, so
+	// that a fixture or an overlaid supervisor waiting for them finishes
+	// its own path instead of being ended through the process handle.
+	releasePaths []string
 }
 
 func fixtureWorkerConfig(t *testing.T, mode, ready string) *goSupConfig {
@@ -270,6 +274,9 @@ func (rs *rawSup) teardown() {
 }
 
 func (rs *rawSup) teardownBody() {
+	for _, path := range rs.releasePaths {
+		_ = os.WriteFile(path, []byte("1"), 0o600)
+	}
 	rs.ctrlW.Close()
 	if !rs.awaitExit(5 * time.Second) {
 		_ = rs.cmd.Process.Kill()
@@ -280,6 +287,13 @@ func (rs *rawSup) teardownBody() {
 	rs.statR.Close()
 	rs.outR.Close()
 	rs.werrR.Close()
+}
+
+// releaseOnTeardown names files the harness writes before it ends this
+// supervisor. The harness cleanup runs before any cleanup a test registered
+// earlier, so a release the test did not write itself must be written here.
+func (rs *rawSup) releaseOnTeardown(paths ...string) {
+	rs.releasePaths = append(rs.releasePaths, paths...)
 }
 
 func (rs *rawSup) waitExit(t *testing.T) error {
@@ -1295,6 +1309,7 @@ func TestSupervisorRawGroupVerifyFailureIsFatalOnTheSessionSequence(t *testing.T
 	cfg.Env = append(cfg.Env, h.env("worker")...)
 	rs := startRawSupervisorOpt(t, cfg, []string{"SR_TEST_PARK_MODE=exit-pending", "SR_TEST_FATAL_RELEASE=" + release, "SR_TEST_FATAL_HOLDING=" + holding}, nil, &stderr)
 	supervisor = rs
+	rs.releaseOnTeardown(release)
 	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
 	rs.sendCtrl(t, ctrlStart, false)
 	worker, group := readyProcess(t, ready)

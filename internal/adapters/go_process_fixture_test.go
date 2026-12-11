@@ -63,12 +63,12 @@ func TestGoProcessFixture(t *testing.T) {
 	}
 	if mode == "tree" || mode == "pipe" || mode == "pipe-failure" {
 		child := exec.Command(os.Args[0], "-test.run=^TestGoProcessFixture$")
-		child.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=block", "STATERIPPLE_PROCESS_READY="+ready+".child", "STATERIPPLE_FIXTURE_ROLE=child", "STATERIPPLE_FIXTURE_DELAY_READY_MS=0")
+		child.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=block", "STATERIPPLE_PROCESS_READY="+ready+".child", "STATERIPPLE_FIXTURE_ROLE=child", "STATERIPPLE_FIXTURE_DELAY_READY_MS=0", "STATERIPPLE_FIXTURE_READY_GATE=")
 		child.Stdout, child.Stderr = os.Stdout, os.Stderr
 		if err := child.Start(); err != nil {
 			t.Fatal(err)
 		}
-		fixtureChild.Store(child)
+		fixtureOwnChild(child)
 		if mode == "pipe-failure" {
 			os.Exit(7)
 		}
@@ -82,12 +82,12 @@ func TestGoProcessFixture(t *testing.T) {
 		// for that member: the supervisor's group verification sees a
 		// PGID it did not create while the worker is still alive.
 		child := exec.Command(os.Args[0], "-test.run=^TestGoProcessFixture$")
-		child.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=block", "STATERIPPLE_PROCESS_READY="+ready+".child", "STATERIPPLE_PROCESS_LIFETIME=60", "STATERIPPLE_FIXTURE_ROLE=child", "STATERIPPLE_FIXTURE_DELAY_READY_MS=0")
+		child.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=block", "STATERIPPLE_PROCESS_READY="+ready+".child", "STATERIPPLE_PROCESS_LIFETIME=60", "STATERIPPLE_FIXTURE_ROLE=child", "STATERIPPLE_FIXTURE_DELAY_READY_MS=0", "STATERIPPLE_FIXTURE_READY_GATE=")
 		child.Stdout, child.Stderr = os.Stdout, os.Stderr
 		if err := child.Start(); err != nil {
 			t.Fatal(err)
 		}
-		fixtureChild.Store(child)
+		fixtureOwnChild(child)
 		readyProcess(t, ready+".child")
 		own, err := syscall.Getpgid(os.Getpid())
 		if err != nil {
@@ -110,7 +110,7 @@ func TestGoProcessFixture(t *testing.T) {
 		// supervisor's park, so it must already describe the moved state.
 		fixtureDelayReady()
 		writeFixturePidfile(t, ready, os.Getpid(), own)
-		_ = child.Wait()
+		fixtureAwaitChild()
 		os.Exit(0)
 	}
 	if mode == "tree-ready" {
@@ -118,12 +118,12 @@ func TestGoProcessFixture(t *testing.T) {
 		// and exits at once: the descendant survives only for as long as
 		// nobody stops the group.
 		child := exec.Command(os.Args[0], "-test.run=^TestGoProcessFixture$")
-		child.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=block", "STATERIPPLE_PROCESS_READY="+ready+".child", "STATERIPPLE_PROCESS_LIFETIME=60", "STATERIPPLE_FIXTURE_ROLE=child", "STATERIPPLE_FIXTURE_DELAY_READY_MS=0")
+		child.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=block", "STATERIPPLE_PROCESS_READY="+ready+".child", "STATERIPPLE_PROCESS_LIFETIME=60", "STATERIPPLE_FIXTURE_ROLE=child", "STATERIPPLE_FIXTURE_DELAY_READY_MS=0", "STATERIPPLE_FIXTURE_READY_GATE=")
 		child.Stdout, child.Stderr = os.Stdout, os.Stderr
 		if err := child.Start(); err != nil {
 			t.Fatal(err)
 		}
-		fixtureChild.Store(child)
+		fixtureOwnChild(child)
 		readyProcess(t, ready+".child")
 		group, err := syscall.Getpgid(os.Getpid())
 		if err != nil {
@@ -184,12 +184,32 @@ func TestGoProcessFixture(t *testing.T) {
 	os.Exit(0)
 }
 
-// fixtureDelayReady sleeps for STATERIPPLE_FIXTURE_DELAY_READY_MS when a
-// test asks for late readiness. STATERIPPLE_FIXTURE_DELAY_READY_POINT selects
-// where the delay applies: "after-connect" (the default, right after the
-// control connection) or "before-pidfile", the point at which the worker is
-// started and connected and, in the tree modes, its child has started too.
+// fixtureDelayReady holds the fixture's own readiness when a test asks for
+// late readiness. STATERIPPLE_FIXTURE_DELAY_READY_POINT selects where it
+// applies: "after-connect" (the default, right after the control connection)
+// or "before-pidfile", the point at which the worker is started and connected
+// and, in the tree modes, its child has started too.
+//
+// STATERIPPLE_FIXTURE_READY_GATE names a file: readiness is held until the
+// file appears, for at most 30 seconds, after which the fixture exits. Only a
+// worker ever waits there: a child of the worker is given an empty gate, so
+// the worker's own readiness is what is held. A test
+// that releases the gate therefore decides exactly when the fixture becomes
+// ready, whatever the machine's load. Without a gate,
+// STATERIPPLE_FIXTURE_DELAY_READY_MS holds readiness for a fixed time.
 func fixtureDelayReady() {
+	if gate := os.Getenv("STATERIPPLE_FIXTURE_READY_GATE"); gate != "" {
+		limit := time.Now().Add(30 * time.Second)
+		for {
+			if _, err := os.Stat(gate); err == nil {
+				return
+			}
+			if time.Now().After(limit) {
+				os.Exit(93)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 	ms, err := strconv.Atoi(os.Getenv("STATERIPPLE_FIXTURE_DELAY_READY_MS"))
 	if err != nil || ms <= 0 || ms > 60000 {
 		return

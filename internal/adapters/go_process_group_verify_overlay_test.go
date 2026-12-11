@@ -294,6 +294,10 @@ func wrongPgidScenario(t *testing.T, extraEnv ...string) (rs *rawSup, paths hold
 	cfg.Env = append(cfg.Env, h.env("worker")...)
 	rs = startRawSupervisorOpt(t, cfg, env, nil, &stderr)
 	supervisor = rs
+	// The harness cleanup runs before the hub cleanup: it must release a
+	// held supervisor first, so that the supervisor finishes its own stop
+	// and wait instead of being ended through the process handle.
+	rs.releaseOnTeardown(release)
 	finish = func() {
 		if stderr.Len() != 0 {
 			t.Errorf("supervisor wrote to stderr: %q", stderr.String())
