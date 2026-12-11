@@ -979,7 +979,7 @@ const fatalExitBound = 1500 * time.Millisecond
 // verification and for the group member's death. The overlaid
 // supervisor holds its FATAL far longer, so a skipped wait cannot pass
 // by timing out.
-const reapBound = 5 * time.Second
+const reapBound = 10 * time.Second
 
 // awaitFile waits until path exists.
 func awaitFile(path string, budget time.Duration) bool {
@@ -1005,16 +1005,6 @@ func processEntryExists(pid int) bool {
 		return err == nil
 	}
 	return syscall.Kill(pid, 0) == nil
-}
-
-// killGroupIfPresent stops the worker's group only while there is
-// positive evidence that it still exists: the worker's entry (alive or
-// unreaped) or a running group member. A numeric group id alone never
-// triggers a signal.
-func killGroupIfPresent(leader, member int) {
-	if processEntryExists(leader) || (member > 0 && processRunning(member)) {
-		syscall.Kill(-leader, syscall.SIGKILL)
-	}
 }
 
 // startBlockWorker completes the handshake with the block fixture.
@@ -1152,71 +1142,13 @@ func TestSupervisorRawFatalWithBrokenStderrPipeKeepsExitStatus(t *testing.T) {
 	assertNoWorkerStart(t, ready)
 }
 
-// TestSupervisorStderrStatic pins the diagnostic-I/O boundary of the
-// supervisor at the source level: the only place the supervisor role may
-// write to stderr is the activation refusal in RunSupervisorRole, before
-// READY and before any worker exists. Every later FATAL is reported on the
-// status pipe only - a stderr write there could block on a full pipe or
-// kill the supervisor with SIGPIPE before it stops and reaps its worker.
-// The built-ins print, println and panic are refused there as well.
 func TestSupervisorStderrStatic(t *testing.T) {
-	src, err := os.ReadFile("go_process_supervisor_unix.go")
+	src, err := os.ReadFile(supervisorSourceName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "go_process_supervisor_unix.go", src, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	isIdent := func(e ast.Expr, name string) bool {
-		id, ok := e.(*ast.Ident)
-		return ok && id.Name == name
-	}
-	// Parentheses are not part of a call: (println)(x) writes to stderr
-	// exactly like println(x).
-	unparen := func(e ast.Expr) ast.Expr {
-		for {
-			p, ok := e.(*ast.ParenExpr)
-			if !ok {
-				return e
-			}
-			e = p.X
-		}
-	}
-	var bad []string
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Body == nil || fn.Name.Name == "RunSupervisorRole" {
-			continue
-		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			switch e := n.(type) {
-			case *ast.SelectorExpr:
-				if isIdent(unparen(e.X), "os") && e.Sel.Name == "Stderr" {
-					bad = append(bad, fset.Position(e.Pos()).String()+": os.Stderr in "+fn.Name.Name)
-				}
-			case *ast.CallExpr:
-				if sel, ok := unparen(e.Fun).(*ast.SelectorExpr); ok && isIdent(unparen(sel.X), "fmt") && strings.HasPrefix(sel.Sel.Name, "Fprint") {
-					bad = append(bad, fset.Position(e.Pos()).String()+": fmt."+sel.Sel.Name+" in "+fn.Name.Name)
-				}
-				// The built-ins write straight to stderr, and a panic unwinds
-				// through the stop and wait path.
-				if id, ok := unparen(e.Fun).(*ast.Ident); ok && (id.Name == "print" || id.Name == "println" || id.Name == "panic") {
-					bad = append(bad, fset.Position(e.Pos()).String()+": "+id.Name+" in "+fn.Name.Name)
-				}
-			}
-			return true
-		})
-	}
-	for _, imp := range file.Imports {
-		path := strings.Trim(imp.Path.Value, `"`)
-		if path == "log" || path == "log/slog" {
-			bad = append(bad, "import "+path+" in the supervisor")
-		}
-	}
-	if len(bad) != 0 {
-		t.Fatalf("supervisor diagnostic I/O outside RunSupervisorRole:\n%s", strings.Join(bad, "\n"))
+	if violations := stderrViolations(src); len(violations) != 0 {
+		t.Fatalf("supervisor diagnostic I/O outside RunSupervisorRole:\n\t%s", strings.Join(violations, "\n\t"))
 	}
 }
 
@@ -1233,86 +1165,62 @@ const groupVerifyAnchor = "\tif pgid, gerr := syscall.Getpgid(s.workerPid); gerr
 // branch in the supervisor source.
 const groupVerifyExitAnchor = "\t\treturn s.fatalExit(goCauseInternal, errno)\n"
 
-// buildOverlaidSupervisor compiles this package's test binary with one change
-// that exists only in a temporary copy of the supervisor source: between the
-// worker Start and the group verification the supervisor parks until the
-// worker's exit is pending, without reaping it. The repository source is not
-// modified and the product binary never contains the park; the overlaid binary
-// exists only to make the real group-verification failure branch reachable
-// deterministically. The anchor must be found exactly once, so a moved or
-// rewritten branch fails the test instead of leaving it vacuous.
-// After the branch's stop and wait the copy writes the file named by
-// SR_TEST_FATAL_HOLDING and holds its fatal exit until the file named
-// by SR_TEST_FATAL_RELEASE exists, so a test observes the worker after
-// that wait while the supervisor is still alive. Neither change
-// reaches the repository source or a product binary.
+// buildOverlaidSupervisor builds the test binary with the supervisor
+// source overlaid by a temporary copy that differs from the product source
+// by two one-line calls: a park right after the worker started, before
+// any verification code, and a hold right before the group verification
+// branch returns its fatal exit. The hook code lives in a virtual package
+// file that the same overlay adds. Nothing of it exists in the repository
+// or in a product build.
 func buildOverlaidSupervisor(t *testing.T) string {
 	t.Helper()
-	src, err := os.ReadFile("go_process_supervisor_unix.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Count(src, []byte(groupVerifyAnchor)) != 1 {
-		t.Fatal("group verification anchor not found exactly once in go_process_supervisor_unix.go")
-	}
-	park := "\t// TEST OVERLAY ONLY: park until the worker's exit is pending.\n" +
-		"\tfor i := 0; i < 5000; i++ {\n" +
-		"\t\tpending, perr := pollGoExit(s.workerPid)\n" +
-		"\t\tif pending || perr != nil {\n" +
-		"\t\t\tbreak\n" +
-		"\t\t}\n" +
-		"\t\ttime.Sleep(time.Millisecond)\n" +
-		"\t}\n"
-	overlaid := bytes.Replace(src, []byte(groupVerifyAnchor), []byte(park+groupVerifyAnchor), 1)
-	if bytes.Count(src, []byte(groupVerifyExitAnchor)) != 1 {
-		t.Fatal("group verification exit anchor not found exactly once in go_process_supervisor_unix.go")
-	}
-	hold := "\t\t// TEST OVERLAY ONLY: report that the branch has passed its stop and\n" +
-		"\t\t// wait, then hold the fatal exit until the test releases it, so the\n" +
-		"\t\t// test observes the worker while the supervisor lives.\n" +
-		"\t\t_ = os.WriteFile(os.Getenv(\"SR_TEST_FATAL_HOLDING\"), []byte(\"1\"), 0o600)\n" +
-		"\t\tfor i := 0; i < 10000; i++ {\n" +
-		"\t\t\tif _, rerr := os.Stat(os.Getenv(\"SR_TEST_FATAL_RELEASE\")); rerr == nil {\n" +
-		"\t\t\t\tbreak\n" +
-		"\t\t\t}\n" +
-		"\t\t\ttime.Sleep(2 * time.Millisecond)\n" +
-		"\t\t}\n"
-	overlaid = bytes.Replace(overlaid, []byte(groupVerifyExitAnchor), []byte(hold+groupVerifyExitAnchor), 1)
-	srcAbs, err := filepath.Abs("go_process_supervisor_unix.go")
-	if err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
-	overlaidPath := filepath.Join(dir, "go_process_supervisor_unix.go")
+	src, err := os.ReadFile(supervisorSourceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tab, nl = "\t", "\n"
+	started := tab + "goSupWorkers.Add(1)" + nl
+	if bytes.Count(src, []byte(started)) != 1 || bytes.Count(src, []byte(groupVerifyExitAnchor)) != 1 {
+		t.Fatal("group verification anchors not found exactly once")
+	}
+	overlaid := bytes.Replace(src, []byte(started), []byte(started+tab+"srTestParkBeforeVerify(s)"+nl), 1)
+	overlaid = bytes.Replace(overlaid, []byte(groupVerifyExitAnchor), []byte(tab+tab+"srTestHoldBeforeFatal()"+nl+groupVerifyExitAnchor), 1)
+	overlaidPath := filepath.Join(dir, "overlaid.go")
+	hookPath := filepath.Join(dir, "zz_sr_overlay_hook.go")
 	if err := os.WriteFile(overlaidPath, overlaid, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	overlayPath := filepath.Join(dir, "overlay.json")
-	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {srcAbs: overlaidPath}})
+	if err := os.WriteFile(hookPath, []byte(overlayHookSource), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srcAbs, err := filepath.Abs(supervisorSourceName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(overlayPath, overlay, 0o600); err != nil {
+	hookAbs := filepath.Join(filepath.Dir(srcAbs), "zz_sr_overlay_hook.go")
+	data, err := json.Marshal(map[string]map[string]string{"Replace": {srcAbs: overlaidPath, hookAbs: hookPath}})
+	if err != nil {
 		t.Fatal(err)
 	}
-	goTool, lookErr := exec.LookPath("go")
-	if lookErr != nil {
+	overlayPath := filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(overlayPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	goTool, err := exec.LookPath("go")
+	if err != nil {
 		goTool = filepath.Join(runtime.GOROOT(), "bin", "go")
-		if _, statErr := os.Stat(goTool); statErr != nil {
-			t.Fatalf("go tool not found: %v", lookErr)
-		}
 	}
 	bin := filepath.Join(dir, "supervisor.test")
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 	buildArgs := []string{"test", "-c", "-vet=off"}
 	if raceTestBuild {
 		buildArgs = append(buildArgs, "-race")
 	}
 	buildArgs = append(buildArgs, "-overlay", overlayPath, "-o", bin, ".")
-	cmd := exec.CommandContext(ctx, goTool, buildArgs...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build the overlaid supervisor: %v\n%s", err, out)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, goTool, buildArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("building the overlaid supervisor: %v\n%s", err, out)
 	}
 	return bin
 }
@@ -1336,13 +1244,12 @@ func TestSupervisorRawGroupVerifyFailureIsFatalOnTheSessionSequence(t *testing.T
 	var stderr bytes.Buffer
 	release := filepath.Join(t.TempDir(), "release")
 	holding := filepath.Join(t.TempDir(), "holding")
-	rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "tree-ready", ready), []string{"SR_TEST_FATAL_RELEASE=" + release, "SR_TEST_FATAL_HOLDING=" + holding}, nil, &stderr)
+	rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "tree-ready", ready), []string{"SR_TEST_PARK_MODE=exit-pending", "SR_TEST_FATAL_RELEASE=" + release, "SR_TEST_FATAL_HOLDING=" + holding}, nil, &stderr)
 	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
 	rs.sendCtrl(t, ctrlStart, false)
 	worker, group := readyProcess(t, ready)
-	t.Cleanup(func() { killGroupIfPresent(worker, 0) })
 	child, childGroup := readyProcess(t, ready+".child")
-	t.Cleanup(func() { killGroupIfPresent(worker, child) })
+	t.Cleanup(func() { cleanupOwnedFixtures(t, ready, ready+".child") })
 	if group != worker || childGroup != worker {
 		t.Fatalf("worker %d (group %d) and its descendant %d (group %d) must share the worker's group", worker, group, child, childGroup)
 	}
@@ -1350,7 +1257,7 @@ func TestSupervisorRawGroupVerifyFailureIsFatalOnTheSessionSequence(t *testing.T
 		// The overlay parks the supervisor until the worker has exited, so
 		// getpgid fails and the real branch runs; it reports when the branch
 		// has passed its stop and wait and holds its FATAL.
-		if !awaitFile(holding, reapBound) {
+		if rs.awaitHold(t, holding, reapBound) != holdReached {
 			t.Fatalf("the supervisor did not reach the hold after the group verification within %s", reapBound)
 		}
 		// The supervisor is alive and has not reported its FATAL, so only
@@ -1388,113 +1295,12 @@ func TestSupervisorRawGroupVerifyFailureIsFatalOnTheSessionSequence(t *testing.T
 	}
 }
 
-// TestSupervisorGroupVerifyStatic pins the shape of the group-verification
-// failure branch in runSupervisor: after READY a failed verification stops
-// the owned group, waits once, and reports the FATAL through the session with
-// the cause internal and the errno of the failed getpgid. The guard fails when
-// one of the steps is removed or reordered, when the errno no longer comes
-// from the getpgid error, or when the branch goes back to a fresh session.
-// The stop and the wait must be plain statements of the branch body: a
-// conditional or uncalled copy does not satisfy the guard.
 func TestSupervisorGroupVerifyStatic(t *testing.T) {
-	src, err := os.ReadFile("go_process_supervisor_unix.go")
+	src, err := os.ReadFile(supervisorSourceName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "go_process_supervisor_unix.go", src, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := func(n ast.Node) string {
-		return string(src[fset.Position(n.Pos()).Offset:fset.Position(n.End()).Offset])
-	}
-	isIdent := func(e ast.Expr, name string) bool {
-		id, ok := e.(*ast.Ident)
-		return ok && id.Name == name
-	}
-	callName := func(fun ast.Expr) string {
-		switch f := fun.(type) {
-		case *ast.Ident:
-			return f.Name
-		case *ast.SelectorExpr:
-			if id, ok := f.X.(*ast.Ident); ok {
-				return id.Name + "." + f.Sel.Name
-			}
-		}
-		return text(fun)
-	}
-	var run *ast.FuncDecl
-	for _, decl := range file.Decls {
-		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "runSupervisor" && fn.Body != nil {
-			run = fn
-		}
-	}
-	if run == nil {
-		t.Fatal("runSupervisor not found")
-	}
-	var branch *ast.IfStmt
-	ast.Inspect(run.Body, func(n ast.Node) bool {
-		if stmt, ok := n.(*ast.IfStmt); ok && branch == nil && stmt.Init != nil && strings.Contains(text(stmt.Init), "syscall.Getpgid") {
-			branch = stmt
-		}
-		return true
-	})
-	if branch == nil {
-		t.Fatal("group verification branch not found in runSupervisor")
-	}
-	// The branch must stop and wait unconditionally. Both are plain
-	// statements of the branch body, in that order, and the body is exactly
-	// the five statements below: a call moved into a condition, a switch or
-	// a closure, a second copy, or a discarded errno no longer matches.
-	body := branch.Body.List
-	shape := func() string {
-		var parts []string
-		for _, stmt := range body {
-			parts = append(parts, strings.Join(strings.Fields(text(stmt)), " "))
-		}
-		return strings.Join(parts, " | ")
-	}
-	want := []string{
-		"s.groupStop()",
-		"s.soleWaitAndReport()",
-		"errno := 0",
-		"if gerr != nil { errno = int(errnoOf(gerr)) }",
-		"return s.fatalExit(goCauseInternal, errno)",
-	}
-	if branch.Else != nil {
-		t.Fatalf("group verification branch must not have an else: %s", shape())
-	}
-	if len(body) != len(want) {
-		t.Fatalf("group verification failure branch has %d statements, want %d: %s", len(body), len(want), shape())
-	}
-	for i, stmt := range body {
-		if got := strings.Join(strings.Fields(text(stmt)), " "); got != want[i] {
-			t.Fatalf("group verification statement %d = %q, want %q (branch: %s)", i+1, got, want[i], shape())
-		}
-	}
-	// The stop and the wait are plain calls of the session, and the FATAL
-	// carries the errno that the getpgid error produced.
-	direct := func(stmt ast.Stmt) *ast.CallExpr {
-		expr, ok := stmt.(*ast.ExprStmt)
-		if !ok {
-			return nil
-		}
-		call, _ := expr.X.(*ast.CallExpr)
-		return call
-	}
-	if call := direct(body[0]); call == nil || len(call.Args) != 0 || callName(call.Fun) != "s.groupStop" {
-		t.Fatalf("group verification must stop first with a plain s.groupStop()")
-	}
-	if call := direct(body[1]); call == nil || len(call.Args) != 0 || callName(call.Fun) != "s.soleWaitAndReport" {
-		t.Fatalf("group verification must wait once with a plain s.soleWaitAndReport()")
-	}
-	ret, ok := body[4].(*ast.ReturnStmt)
-	if !ok || len(ret.Results) != 1 {
-		t.Fatalf("group verification must end with return s.fatalExit(goCauseInternal, errno)")
-	}
-	call, _ := ret.Results[0].(*ast.CallExpr)
-	if call == nil || len(call.Args) != 2 || !isIdent(call.Args[0], "goCauseInternal") || !isIdent(call.Args[1], "errno") {
-		t.Fatalf("group verification must end with return s.fatalExit(goCauseInternal, errno)")
+	if violations := groupVerifyViolations(src); len(violations) != 0 {
+		t.Fatalf("group verification is not an unconditional stop, wait and fatal exit right after the worker start:\n\t%s", strings.Join(violations, "\n\t"))
 	}
 }

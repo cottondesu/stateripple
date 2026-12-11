@@ -68,6 +68,41 @@ func TestGoProcessFixture(t *testing.T) {
 			os.Exit(0)
 		}
 	}
+	if mode == "tree-ready-moved" {
+		// A worker that keeps a live member in its original process
+		// group, then joins a group the supervisor does not own and waits
+		// for that member: the supervisor's group verification sees a
+		// PGID it did not create while the worker is still alive.
+		child := exec.Command(os.Args[0], "-test.run=^TestGoProcessFixture$")
+		child.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=block", "STATERIPPLE_PROCESS_READY="+ready+".child", "STATERIPPLE_PROCESS_LIFETIME=60")
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		readyProcess(t, ready+".child")
+		own, err := syscall.Getpgid(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, err := strconv.Atoi(os.Getenv("STATERIPPLE_MOVE_TO_PGID"))
+		if err != nil || target <= 1 || target == own {
+			os.Exit(94)
+		}
+		if err := syscall.Setpgid(0, target); err != nil {
+			os.Exit(94)
+		}
+		if pgid, err := syscall.Getpgid(0); err != nil || pgid != target {
+			os.Exit(94)
+		}
+		if err := os.WriteFile(ready+".moved", []byte(fmt.Sprintf("%d %d", os.Getpid(), target)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The worker's own pidfile is written last: it releases the
+		// supervisor's park, so it must already describe the moved state.
+		writeFixturePidfile(t, ready, os.Getpid(), own)
+		_ = child.Wait()
+		os.Exit(0)
+	}
 	if mode == "tree-ready" {
 		// A worker that leaves a live descendant in its own process group
 		// and exits at once: the descendant survives only for as long as
@@ -83,18 +118,14 @@ func TestGoProcessFixture(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(ready, []byte(fmt.Sprintf("%d %d", os.Getpid(), group)), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeFixturePidfile(t, ready, os.Getpid(), group)
 		os.Exit(0)
 	}
 	group, err := syscall.Getpgid(os.Getpid())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(ready, []byte(fmt.Sprintf("%d %d", os.Getpid(), group)), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFixturePidfile(t, ready, os.Getpid(), group)
 	if mode == "stopped" {
 		if err := syscall.Kill(os.Getpid(), syscall.SIGSTOP); err != nil {
 			t.Fatal(err)
