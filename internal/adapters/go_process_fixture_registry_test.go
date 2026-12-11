@@ -22,7 +22,6 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-	"time"
 )
 
 var fixtureLocks struct {
@@ -123,50 +122,39 @@ func fixtureResidue(files ...string) []string {
 	return residue
 }
 
-// cleanupOwnedFixtures ends fixtures that this test launched and that are
-// still alive when the test is over. A signal goes only to a pid named by
-// a pidfile whose lock is still held, that is to the live writer itself:
-// the file exists because this test's fixture wrote it (launch record),
-// the lock holder is the process that wrote that pid (identity), and a
-// group is signalled only when that same live fixture leads the group it
-// reported (group relation). A stale file, an unlocked file or a file
-// that cannot be evaluated never causes a signal. A fixture that is still
-// alive after the kill is reported, not hidden.
+// cleanupOwnedFixtures never signals. It reports, and fails the test on,
+// every fixture of this test that is still alive when the test is over.
+// A fixture is ended only through what the test itself holds for it: the
+// *exec.Cmd handle of a direct child, or the control channel of a fixture
+// hub (go_process_fixture_control_test.go). A pidfile, even one whose lock
+// is held, is a point-in-time observation: between that observation and a
+// signal by number the pid may name a different process, so a pidfile is
+// never a licence to signal a pid or a process group.
 func cleanupOwnedFixtures(t testing.TB, files ...string) {
 	t.Helper()
-	for _, path := range files {
-		pid, group, err := readPidfile(path)
-		if err != nil {
-			continue
-		}
-		alive, known := fixtureAlive(path)
-		if !known || !alive {
-			continue
-		}
-		_ = syscall.Kill(pid, syscall.SIGKILL)
-		if pid == group {
-			_ = syscall.Kill(-group, syscall.SIGKILL)
-		}
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		residue := fixtureResidue(files...)
-		if len(residue) == 0 {
-			return
-		}
-		if !time.Now().Before(deadline) {
-			t.Errorf("cleanup: fixtures still alive after the kill:\n%s", strings.Join(residue, "\n"))
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	residue := fixtureResidue(files...)
+	if len(residue) != 0 {
+		t.Errorf("cleanup: fixtures still alive; no signal was sent:\n%s", strings.Join(residue, "\n"))
 	}
 }
 
+// errorRecorder collects Errorf calls so that a test can check what a
+// cleanup reports without failing itself.
+type errorRecorder struct {
+	testing.TB
+	errs []string
+}
+
+func (r *errorRecorder) Errorf(format string, args ...interface{}) {
+	r.errs = append(r.errs, fmt.Sprintf(format, args...))
+}
+
 // TestFixturePidfileLockIdentity checks what the fixture pidfile lock does
-// and does not establish. It never signals a process on the evidence of a
-// pidfile alone: an unlocked file that names this very test binary must
-// leave the cleanup inert, and a lock held in this process must never be
-// passed to the cleanup, because its "pid pgid" names this test binary.
+// and does not establish, and that the cleanup never signals: not on the
+// evidence of an unlocked file that names this very test binary, and not
+// on the evidence of a live fixture whose pidfile names this test binary's
+// group. A live fixture is reported; ending it is left to the handle or
+// control channel the test holds for it.
 func TestFixturePidfileLockIdentity(t *testing.T) {
 	dir := t.TempDir()
 	self := os.Getpid()
@@ -225,11 +213,24 @@ func TestFixturePidfileLockIdentity(t *testing.T) {
 		t.Fatalf("fixtureAlive(%s) = %t, %t after the release; want no live writer", inProcess, alive, known)
 	}
 
-	// (d) The cleanup ends the live leader it launched and reports no
-	// residue afterwards.
-	cleanupOwnedFixtures(t, leader, inProcess)
-	if res := fixtureResidue(leader, inProcess); len(res) != 0 {
-		t.Fatalf("fixtureResidue = %q after the cleanup, want none", res)
+	// (d) The cleanup reports a live fixture and never signals it. The
+	// leader this test launched is still alive afterwards and ends only
+	// through the handle this test holds for it.
+	rec := &errorRecorder{TB: t}
+	cleanupOwnedFixtures(rec, leader, inProcess)
+	if len(rec.errs) != 1 || !strings.Contains(rec.errs[0], leader) {
+		t.Fatalf("cleanup errors = %q, want one report naming the live leader %s", rec.errs, leader)
+	}
+	if alive, known := fixtureAlive(leader); !known || !alive {
+		t.Fatalf("fixtureAlive(%s) = %t, %t after a cleanup that must not signal; want the leader still alive", leader, alive, known)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("ending the leader through the test's own handle: %v", err)
 	}
 	_ = cmd.Wait()
+	rec = &errorRecorder{TB: t}
+	cleanupOwnedFixtures(rec, leader, inProcess)
+	if len(rec.errs) != 0 {
+		t.Fatalf("cleanup errors = %q after the leader ended; want none", rec.errs)
+	}
 }

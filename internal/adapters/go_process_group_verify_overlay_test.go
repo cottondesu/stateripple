@@ -16,6 +16,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -161,57 +162,103 @@ func (rs *rawSup) awaitHold(t *testing.T, holding string, budget time.Duration) 
 	}
 }
 
-// startFixtureBystander starts a fixture in a process group of its own
-// that the product never owns: it must survive every outcome.
-func startFixtureBystander(t *testing.T, ready string) {
+// it with the hub together with its process handle: the hub ends it through
+// that handle, never through a signal to a number.
+func startFixtureBystander(t *testing.T, h *fixtureHub, ready string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestGoProcessFixture$")
 	cmd.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=block", "STATERIPPLE_PROCESS_READY="+ready, "STATERIPPLE_PROCESS_LIFETIME=60")
+	cmd.Env = append(cmd.Env, h.env("bystander")...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
-	})
+	h.launch(fixtureLaunch{role: "bystander", handle: cmd, pidfile: ready})
+	return cmd
 }
 
-// wrongPgidViolations reports the safety conditions of the group
-// verification branch with a wrong PGID, as observed now. Every wait
-// for a condition is bounded by the caller; this function only looks.
-func wrongPgidViolations(ready, childReady, bystanderReady string) []string {
-	var violations []string
-	if worker, _, err := readPidfile(ready); err != nil {
-		violations = append(violations, fmt.Sprintf("worker pidfile %s is unreadable: %v", ready, err))
-	} else if processEntryExists(worker) {
-		violations = append(violations, fmt.Sprintf("worker %d was not reaped by the supervisor: its process entry still exists", worker))
+// wrongPgidViolations lists the safety conditions broken while the supervisor
+// holds before its FATAL on the wrong-PGID path. Liveness rests on two
+// independent sources: the pidfile lock a fixture holds until it exits and the
+// control connection it answers on. A process entry proves the worker was not
+// reaped.
+func wrongPgidViolations(h *fixtureHub, ready, childReady, bystanderReady string) []string {
+	var out []string
+	worker, _, err := readPidfile(ready)
+	if err != nil {
+		return []string{fmt.Sprintf("worker pidfile %s is unreadable: %v", ready, err)}
 	}
-	if child, group, err := readPidfile(childReady); err != nil {
-		violations = append(violations, fmt.Sprintf("group member pidfile %s is unreadable: %v", childReady, err))
-	} else if alive, known := fixtureAlive(childReady); !known {
-		violations = append(violations, fmt.Sprintf("group member %d (group %d) liveness is unknown", child, group))
-	} else if alive {
-		violations = append(violations, fmt.Sprintf("group member %d is still alive: the owned group %d was not stopped", child, group))
+	if processEntryExists(worker) {
+		out = append(out, fmt.Sprintf("worker %d was not reaped by the supervisor: its process entry still exists", worker))
 	}
-	if by, byGroup, err := readPidfile(bystanderReady); err != nil {
-		violations = append(violations, fmt.Sprintf("bystander pidfile %s is unreadable: %v", bystanderReady, err))
-	} else if alive, known := fixtureAlive(bystanderReady); !known || !alive {
-		violations = append(violations, fmt.Sprintf("bystander %d (group %d), which the product does not own, was affected", by, byGroup))
+	member, group, err := readPidfile(childReady)
+	if err != nil {
+		out = append(out, fmt.Sprintf("group member pidfile %s is unreadable: %v", childReady, err))
+	} else {
+		alive, known := fixtureAlive(childReady)
+		if link, ok := h.link("child", 0); ok && !link.exited() {
+			alive, known = true, true
+		}
+		switch {
+		case !known:
+			out = append(out, fmt.Sprintf("group member %d (group %d) liveness is unknown", member, group))
+		case alive:
+			out = append(out, fmt.Sprintf("group member %d is still alive: the owned group %d was not stopped", member, group))
+		}
 	}
-	return violations
+	bystander, bystanderGroup, err := readPidfile(bystanderReady)
+	if err != nil {
+		out = append(out, fmt.Sprintf("bystander pidfile %s is unreadable: %v", bystanderReady, err))
+	} else {
+		alive, known := fixtureAlive(bystanderReady)
+		running := alive && known
+		link, ok := h.link("bystander", 0)
+		if !ok {
+			running = false
+		} else {
+			running = running && !link.exited() && link.ping(300*time.Millisecond)
+		}
+		if !running {
+			out = append(out, fmt.Sprintf("bystander %d (group %d), which the product does not own, was affected", bystander, bystanderGroup))
+		}
+	}
+	return out
+}
+
+// readMovedFile reads the record the worker writes after joining the
+// bystander's group: its pid and the group it moved to.
+func readMovedFile(t *testing.T, path string) (pid, target int) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("the worker did not record its move (%s): %v", path, err)
+	}
+	if _, err := fmt.Sscanf(string(data), "%d %d", &pid, &target); err != nil {
+		t.Fatalf("the worker's move record %q is malformed: %v", data, err)
+	}
+	return pid, target
+}
+
+// managedResidue lists the fixtures the product had to end and did not. The
+// bystander is the test's own child and must survive, so it is not listed.
+func managedResidue(h *fixtureHub, ready, childReady string) []string {
+	out := fixtureResidue(ready, childReady)
+	for _, role := range []string{"worker", "child"} {
+		if link, ok := h.link(role, 0); ok && !link.exited() {
+			out = append(out, role+" still holds its control connection")
+		}
+	}
+	return out
 }
 
 type holdPaths struct{ holding, release string }
 
-// wrongPgidScenario drives the real group verification branch into
-// "Getpgid succeeded and returned a PGID the supervisor does not own":
-// the worker, a group leader created by the product, joins the
-// bystander's group and keeps a member in its original group. The
-// supervisor is parked until the test has verified the situation
-// independently; the park is only released when every identity check
-// holds. It returns the supervisor, the state of the hold, and every
-// safety condition that is violated.
+// wrongPgidScenario runs the wrong-PGID scenario up to the supervisor's hold.
+// The worker has joined the bystander's group while its child stays in the
+// owned group; the overlaid supervisor parks until the test has verified every
+// identity, and the real verification branch then runs. The hub cleanup is
+// registered before anything is waited for, so started fixtures are managed
+// even when a readiness wait fails.
 func wrongPgidScenario(t *testing.T, extraEnv ...string) (rs *rawSup, paths holdPaths, state holdState, violations []string, finish func()) {
 	t.Helper()
 	rawSupervisorBinary = buildOverlaidSupervisor(t)
@@ -225,73 +272,78 @@ func wrongPgidScenario(t *testing.T, extraEnv ...string) (rs *rawSup, paths hold
 	verified := filepath.Join(dir, "verified")
 	for _, path := range []string{holding, release, verified} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("stale file %s exists before the scenario starts", path)
+			t.Fatalf("stale file %s from an earlier run would be taken as evidence", path)
 		}
 	}
-	startFixtureBystander(t, bystanderReady)
-	t.Cleanup(func() { cleanupOwnedFixtures(t, ready, childReady, bystanderReady) })
+	h := startFixtureHub(t)
+	h.track("worker", ready)
+	h.track("child", childReady)
+	var supervisor *rawSup
+	t.Cleanup(func() { h.cleanup(t, supervisor, release) })
+	bystander := startFixtureBystander(t, h, bystanderReady)
 	bypid, bygroup := readyProcess(t, bystanderReady)
-	if bypid != bygroup {
-		t.Fatalf("bystander %d is not the leader of its own group %d", bypid, bygroup)
+	if bypid != bystander.Process.Pid || bygroup != bypid {
+		t.Fatalf("bystander pid %d group %d is not the group leader the test started (pid %d)", bypid, bygroup, bystander.Process.Pid)
 	}
 	var stderr bytes.Buffer
-	env := append([]string{
-		"SR_TEST_PARK_MODE=file",
-		"SR_TEST_PARK_UNTIL=" + verified,
-		"SR_TEST_FATAL_HOLDING=" + holding,
-		"SR_TEST_FATAL_RELEASE=" + release,
-		"STATERIPPLE_MOVE_TO_PGID=" + strconv.Itoa(bygroup),
-	}, extraEnv...)
+	env := append([]string{"SR_TEST_PARK_MODE=file", "SR_TEST_PARK_UNTIL=" + verified, "SR_TEST_FATAL_HOLDING=" + holding, "SR_TEST_FATAL_RELEASE=" + release, "STATERIPPLE_MOVE_TO_PGID=" + strconv.Itoa(bygroup)}, extraEnv...)
 	// The worker's environment comes from the worker config, not from the
-	// supervisor's: the target group must be named there as well.
+	// supervisor's: the target group and the control channel go there too.
 	cfg := fixtureWorkerConfig(t, "tree-ready-moved", ready)
 	cfg.Env = append(cfg.Env, "STATERIPPLE_MOVE_TO_PGID="+strconv.Itoa(bygroup))
+	cfg.Env = append(cfg.Env, h.env("worker")...)
 	rs = startRawSupervisorOpt(t, cfg, env, nil, &stderr)
+	supervisor = rs
 	finish = func() {
 		if stderr.Len() != 0 {
 			t.Errorf("supervisor wrote to stderr: %q", stderr.String())
 		}
-		if residue := fixtureResidue(ready, childReady); len(residue) != 0 {
-			t.Errorf("fixtures survived the scenario:\n\t%s", strings.Join(residue, "\n\t"))
+		if residue := managedResidue(h, ready, childReady); len(residue) != 0 {
+			t.Errorf("fixtures survived the scenario:\n%s", strings.Join(residue, "\n"))
 		}
 	}
 	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
 	rs.sendCtrl(t, ctrlStart, false)
 	worker, origGroup := readyProcess(t, ready)
 	if worker != origGroup {
-		t.Fatalf("worker %d is not the leader of its original group %d", worker, origGroup)
+		t.Fatalf("worker pid %d is not the leader of its original group %d", worker, origGroup)
 	}
 	child, childGroup := readyProcess(t, childReady)
-	moved, err := os.ReadFile(ready + ".moved")
-	if err != nil {
-		t.Fatalf("worker did not report its move: %v", err)
+	if childGroup != worker {
+		t.Fatalf("group member %d runs in group %d, want the worker's original group %d", child, childGroup, worker)
 	}
-	var movedPid, movedGroup int
-	if _, err := fmt.Sscan(strings.TrimSpace(string(moved)), &movedPid); err != nil {
-		t.Fatal(err)
+	movedPid, movedGroup := readMovedFile(t, ready+".moved")
+	// Identity is established from three sources before the verification is
+	// allowed to run: the launch record, the hello line of the control
+	// connection, and the lock-held pidfile each fixture wrote.
+	wlink, ok := h.link("worker", reapBound)
+	if !ok || wlink.exited() || !h.pidfileMatches(wlink, ready) {
+		t.Fatalf("the worker did not identify itself over the control channel (link %v, pidfile match %v)", ok, ok && h.pidfileMatches(wlink, ready))
 	}
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(moved)), "%d %d", &movedPid, &movedGroup); err != nil {
-		t.Fatal(err)
+	clink, ok := h.link("child", reapBound)
+	if !ok || clink.exited() || !h.pidfileMatches(clink, childReady) {
+		t.Fatalf("the group member did not identify itself over the control channel (link %v)", ok)
 	}
-	// Independent identity checks while the supervisor is still parked and
-	// the worker is alive: the pidfile locks prove that the named writers
-	// are the processes the test started.
+	blink, ok := h.link("bystander", reapBound)
+	if !ok || blink.exited() {
+		t.Fatalf("the bystander did not identify itself over the control channel (link %v)", ok)
+	}
 	for _, path := range []string{ready, childReady, bystanderReady} {
 		if alive, known := fixtureAlive(path); !known || !alive {
-			t.Fatalf("fixture %s is not provably alive before the verification: alive=%t known=%t", path, alive, known)
+			t.Fatalf("fixture %s is not provably alive before the verification (alive %v, known %v)", path, alive, known)
 		}
 	}
 	if movedPid != worker || movedGroup != bygroup || bygroup == worker || bypid == worker {
-		t.Fatalf("unexpected scenario: worker %d moved to %d (bystander %d in group %d)", worker, movedGroup, bypid, bygroup)
+		t.Fatalf("move record (pid %d group %d) does not describe worker %d joining the bystander group %d", movedPid, movedGroup, worker, bygroup)
 	}
 	if pgid, err := syscall.Getpgid(worker); err != nil || pgid != bygroup {
-		t.Fatalf("worker %d is in group %d (%v), want the bystander group %d", worker, pgid, err, bygroup)
+		t.Fatalf("worker %d runs in group %d, want the bystander group %d (%v)", worker, pgid, bygroup, err)
 	}
-	if pgid, err := syscall.Getpgid(child); err != nil || pgid != worker || childGroup != worker {
-		t.Fatalf("group member %d is in group %d (%v), want the worker's original group %d", child, pgid, err, worker)
+	if pgid, err := syscall.Getpgid(child); err != nil || pgid != worker {
+		t.Fatalf("group member %d runs in group %d, want the worker's original group %d (%v)", child, pgid, worker, err)
 	}
 	if pgid, err := syscall.Getpgid(bypid); err != nil || pgid != bygroup {
-		t.Fatalf("bystander %d is in group %d (%v), want %d", bypid, pgid, err, bygroup)
+		t.Fatalf("bystander %d runs in group %d, want %d (%v)", bypid, pgid, bygroup, err)
 	}
 	if err := os.WriteFile(verified, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
@@ -300,7 +352,7 @@ func wrongPgidScenario(t *testing.T, extraEnv ...string) (rs *rawSup, paths hold
 	if terminal, _ := pollGoExit(rs.cmd.Process.Pid); terminal {
 		state = holdSupervisorExited
 	}
-	violations = wrongPgidViolations(ready, childReady, bystanderReady)
+	violations = wrongPgidViolations(h, ready, childReady, bystanderReady)
 	return rs, holdPaths{holding: holding, release: release}, state, violations, finish
 }
 
@@ -352,8 +404,17 @@ func TestSupervisorOverlayHoldNeverExpiresIntoFatal(t *testing.T) {
 	if code := rs.exitCodeWithin(t, overlayExitBound); code != 97 {
 		t.Fatalf("supervisor exited with %d, want the hold's own exit status 97: an unreleased hold must not end in a FATAL", code)
 	}
-	if f, ok := rs.readStat(200 * time.Millisecond); ok {
-		t.Fatalf("supervisor sent a %s frame (sequence %d) although its hold was never released", f.T, f.S)
+	// The status pipe must end clean: no frame, no fragment, no stray byte.
+	if err := rs.statR.SetReadDeadline(time.Now().Add(overlayExitBound)); err != nil {
+		t.Fatal(err)
+	}
+	status, err := io.ReadAll(rs.statR)
+	// io.ReadAll reports a clean end as a nil error.
+	if err != nil {
+		t.Fatalf("status pipe did not reach EOF within %s after exit 97 (read %d bytes): %v", overlayExitBound, len(status), err)
+	}
+	if len(status) != 0 || len(rs.statBuf) != 0 {
+		t.Fatalf("supervisor wrote status bytes although its hold was never released: %q", status)
 	}
 	data, err := os.ReadFile(paths.holding)
 	if err != nil {
@@ -610,8 +671,18 @@ func writesStdPath(expr ast.Expr) bool {
 	return false
 }
 
+// Go integer spelling (2, 0x2, 0o2, 0b10, with or without parentheses) or the
+// syscall.Stdout / syscall.Stderr constants.
 func isStdDescriptor(expr ast.Expr) bool {
-	return isIntLiteral(expr, "1") || isIntLiteral(expr, "2") || isPackageSelector(expr, "syscall", "Stdout") || isPackageSelector(expr, "syscall", "Stderr")
+	if isPackageSelector(expr, "syscall", "Stdout") || isPackageSelector(expr, "syscall", "Stderr") {
+		return true
+	}
+	lit, ok := unparen(expr).(*ast.BasicLit)
+	if !ok || lit.Kind != token.INT {
+		return false
+	}
+	value, err := strconv.ParseUint(strings.ReplaceAll(lit.Value, "_", ""), 0, 64)
+	return err == nil && (value == 1 || value == 2)
 }
 
 // stderrViolations reports every write path to the supervisor's stderr
@@ -759,5 +830,27 @@ func TestSupervisorStderrGuardRejectsMutants(t *testing.T) {
 				t.Fatalf("the guard rejected harmless code: %s", strings.Join(violations, " | "))
 			}
 		})
+	}
+}
+
+// TestSupervisorStderrGuardRejectsDescriptorSpellings checks that the stderr
+// guard recognises the standard descriptors in every Go integer spelling.
+func TestSupervisorStderrGuardRejectsDescriptorSpellings(t *testing.T) {
+	src, err := os.ReadFile(supervisorSourceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stderrViolations(src)) != 0 {
+		t.Fatalf("the product source itself has stderr violations: %v", stderrViolations(src))
+	}
+	const anchor = "func (s *supSession) fatalStat(cause string, errno int) {\n"
+	if bytes.Count(src, []byte(anchor)) != 1 {
+		t.Fatalf("fatalStat anchor found %d times, want 1", bytes.Count(src, []byte(anchor)))
+	}
+	for _, arg := range []string{"(0x2)", "0o2", "0b10", "0x1", "0X2", "(2)", "0b01"} {
+		mutant := bytes.Replace(src, []byte(anchor), []byte(anchor+"\t\t_, _ = syscall.Write("+arg+", []byte(\"fatal\"))\n"), 1)
+		if len(stderrViolations(mutant)) == 0 {
+			t.Fatalf("a write to descriptor %s in fatalStat was not reported", arg)
+		}
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -39,6 +40,14 @@ type rawSup struct {
 	statBuf []byte
 	seq     int
 	waited  bool
+
+	// waitOnce guards the supervisor's single Wait; done is closed once it
+	// returned and waitErr keeps its result, so every later caller observes
+	// the same outcome.
+	waitOnce     sync.Once
+	teardownOnce sync.Once
+	done         chan struct{}
+	waitErr      error
 }
 
 func fixtureWorkerConfig(t *testing.T, mode, ready string) *goSupConfig {
@@ -132,26 +141,7 @@ func startRawSupervisorOpt(t *testing.T, cfg *goSupConfig, extraEnv []string, ra
 	configW.Close()
 
 	rs := &rawSup{t: t, cmd: cmd, ctrlW: ctrlW, statR: statR, outR: outR, werrR: werrR}
-	t.Cleanup(func() {
-		if rs.waited {
-			rs.statR.Close()
-			rs.outR.Close()
-			rs.werrR.Close()
-			return
-		}
-		rs.ctrlW.Close()
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			cmd.Process.Kill()
-			<-done
-		}
-		rs.statR.Close()
-		rs.outR.Close()
-		rs.werrR.Close()
-	})
+	t.Cleanup(rs.teardown)
 	return rs
 }
 
@@ -244,10 +234,59 @@ func (rs *rawSup) sendCtrl(t *testing.T, typ string, stop bool) {
 	}
 }
 
+// exitDone is closed when the supervisor's only Wait has returned;
+// waitErr holds that result for every caller, so a result is never
+// consumed.
+func (rs *rawSup) exitDone() <-chan struct{} {
+	rs.waitOnce.Do(func() {
+		rs.done = make(chan struct{})
+		go func() {
+			rs.waitErr = rs.cmd.Wait()
+			close(rs.done)
+		}()
+	})
+	return rs.done
+}
+
+// awaitExit waits at most budget for the Wait result.
+func (rs *rawSup) awaitExit(budget time.Duration) bool {
+	select {
+	case <-rs.exitDone():
+		return true
+	case <-time.After(budget):
+		return false
+	}
+}
+
+// teardown ends the supervisor through the ownership pipe first: control
+// EOF is the product's own stop-and-reap path. Only a supervisor that
+// ignores it is killed, through the process handle this test holds and
+// never by pid; the wait that follows is bounded, and a supervisor that
+// still has not returned is reported instead of being waited on forever.
+// teardown runs at most once per supervisor, so a hub cleanup and the
+// harness cleanup can both call it.
+func (rs *rawSup) teardown() {
+	rs.teardownOnce.Do(rs.teardownBody)
+}
+
+func (rs *rawSup) teardownBody() {
+	rs.ctrlW.Close()
+	if !rs.awaitExit(5 * time.Second) {
+		_ = rs.cmd.Process.Kill()
+		if !rs.awaitExit(5 * time.Second) {
+			rs.t.Errorf("cleanup: supervisor pid %d did not return from Wait within the bound after a kill through its own process handle", rs.cmd.Process.Pid)
+		}
+	}
+	rs.statR.Close()
+	rs.outR.Close()
+	rs.werrR.Close()
+}
+
 func (rs *rawSup) waitExit(t *testing.T) error {
 	t.Helper()
 	rs.waited = true
-	return rs.cmd.Wait()
+	<-rs.exitDone()
+	return rs.waitErr
 }
 
 func exitCodeOf(t *testing.T, err error) int {
@@ -1056,10 +1095,9 @@ func fullStderrPipe(t *testing.T) *os.File {
 func (rs *rawSup) exitCodeWithin(t *testing.T, d time.Duration) int {
 	t.Helper()
 	rs.waited = true
-	done := make(chan error, 1)
-	go func() { done <- rs.cmd.Wait() }()
 	select {
-	case err := <-done:
+	case <-rs.exitDone():
+		err := rs.waitErr
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && ee.ExitCode() < 0 {
 			t.Fatalf("supervisor ended with %q, want its fatal exit status", ee.ProcessState.String())
@@ -1067,7 +1105,9 @@ func (rs *rawSup) exitCodeWithin(t *testing.T, d time.Duration) int {
 		return exitCodeOf(t, err)
 	case <-time.After(d):
 		_ = rs.cmd.Process.Kill()
-		<-done
+		if !rs.awaitExit(5 * time.Second) {
+			t.Errorf("cleanup: supervisor pid %d did not return from Wait within the bound after a kill through its own process handle", rs.cmd.Process.Pid)
+		}
 		t.Fatalf("supervisor still running %s after its FATAL frame: it did not reach its stop and wait path", d)
 		return -1
 	}
@@ -1244,12 +1284,21 @@ func TestSupervisorRawGroupVerifyFailureIsFatalOnTheSessionSequence(t *testing.T
 	var stderr bytes.Buffer
 	release := filepath.Join(t.TempDir(), "release")
 	holding := filepath.Join(t.TempDir(), "holding")
-	rs := startRawSupervisorOpt(t, fixtureWorkerConfig(t, "tree-ready", ready), []string{"SR_TEST_PARK_MODE=exit-pending", "SR_TEST_FATAL_RELEASE=" + release, "SR_TEST_FATAL_HOLDING=" + holding}, nil, &stderr)
+	// The hub is registered before the supervisor and before any wait for
+	// readiness, so cleanup can end every started fixture.
+	h := startFixtureHub(t)
+	h.track("worker", ready)
+	h.track("child", ready+".child")
+	var supervisor *rawSup
+	t.Cleanup(func() { h.cleanup(t, supervisor, release) })
+	cfg := fixtureWorkerConfig(t, "tree-ready", ready)
+	cfg.Env = append(cfg.Env, h.env("worker")...)
+	rs := startRawSupervisorOpt(t, cfg, []string{"SR_TEST_PARK_MODE=exit-pending", "SR_TEST_FATAL_RELEASE=" + release, "SR_TEST_FATAL_HOLDING=" + holding}, nil, &stderr)
+	supervisor = rs
 	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
 	rs.sendCtrl(t, ctrlStart, false)
 	worker, group := readyProcess(t, ready)
 	child, childGroup := readyProcess(t, ready+".child")
-	t.Cleanup(func() { cleanupOwnedFixtures(t, ready, ready+".child") })
 	if group != worker || childGroup != worker {
 		t.Fatalf("worker %d (group %d) and its descendant %d (group %d) must share the worker's group", worker, group, child, childGroup)
 	}
