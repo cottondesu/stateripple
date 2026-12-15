@@ -140,14 +140,29 @@ func startRawSupervisorOpt(t *testing.T, cfg *goSupConfig, extraEnv []string, ra
 			return
 		}
 		rs.ctrlW.Close()
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			cmd.Process.Kill()
-			<-done
+		// Sequential, like the product's own teardown: observe the exit
+		// without reaping for at most five seconds after the control pipe
+		// closed, and kill only a supervisor that is still this test's
+		// unreaped direct child, before the single Wait. Nothing is
+		// signalled once the exit was observed or the observation failed.
+		exited, owned := false, true
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			terminal, err := pollGoExit(cmd.Process.Pid)
+			if err != nil {
+				owned = false
+				break
+			}
+			if terminal {
+				exited = true
+				break
+			}
+			time.Sleep(time.Millisecond)
 		}
+		if !exited && owned {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
 		rs.statR.Close()
 		rs.outR.Close()
 		rs.werrR.Close()
