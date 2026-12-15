@@ -140,29 +140,12 @@ func startRawSupervisorOpt(t *testing.T, cfg *goSupConfig, extraEnv []string, ra
 			return
 		}
 		rs.ctrlW.Close()
-		// Sequential, like the product's own teardown: observe the exit
-		// without reaping for at most five seconds after the control pipe
-		// closed, and kill only a supervisor that is still this test's
-		// unreaped direct child, before the single Wait. Nothing is
-		// signalled once the exit was observed or the observation failed.
-		exited, owned := false, true
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			terminal, err := pollGoExit(cmd.Process.Pid)
-			if err != nil {
-				owned = false
-				break
-			}
-			if terminal {
-				exited = true
-				break
-			}
-			time.Sleep(time.Millisecond)
+		// Sequential, like the product's own teardown: see endSequentially.
+		// It sets the waited flag first, so a re-entered cleanup never
+		// repeats the signal or the wait; it only reaches the pipe closes.
+		if _, _, endErr := rs.endSequentially(5 * time.Second); endErr != nil {
+			t.Errorf("raw supervisor cleanup: %v", endErr)
 		}
-		if !exited && owned {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
 		rs.statR.Close()
 		rs.outR.Close()
 		rs.werrR.Close()
@@ -1065,42 +1048,72 @@ func fullStderrPipe(t *testing.T) *os.File {
 	return w
 }
 
-// exitCodeWithin waits at most d for the supervisor to exit. A supervisor
-// that keeps running after its FATAL frame never reached its stop and wait
-// path; one that died from a signal replaced its fatal exit status.
-//
-// The wait is sequential, as in the product's own teardown: the exit is
-// observed without reaping until it is pending, and a timeout kills only a
-// supervisor that is still this test's unreaped direct child, so its PID is
-// reserved, and always before the single Wait. Wait and Kill never run at
-// the same time, nothing is signalled once the exit was observed or the
-// observation failed (ECHILD: the child is no longer ours to signal), and
-// Wait is called exactly once.
-func (rs *rawSup) exitCodeWithin(t *testing.T, d time.Duration) int {
-	t.Helper()
+// endSequentially ends the raw supervisor the way the product ends its own
+// supervisor (supSequentialWait): Wait and Kill never run at the same time
+// and Wait runs at most once per rawSup. The exit is observed without
+// reaping until the deadline. A terminal observation goes to the single
+// Wait. ECHILD means the supervisor is no longer a waitable child of this
+// test and is never signalled. Any other observation error keeps observing.
+// At the deadline the supervisor is killed only while it is provably still
+// this test's unreaped direct child (a fresh non-terminal observation, so
+// its PID is reserved) and the SIGCHLD disposition reserves exited children
+// (verifyGoChildDisposition). When that cannot be confirmed, or the Kill
+// fails, nothing further is done: no signal, no Wait on a live child, and
+// endErr says so. timedOut reports that the deadline was reached without a
+// terminal observation. The durations are observations, not bounds: they
+// assume the OS keeps making progress.
+func (rs *rawSup) endSequentially(d time.Duration) (waitErr error, timedOut bool, endErr error) {
 	rs.waited = true
+	pid := rs.cmd.Process.Pid
 	exited, owned := false, true
 	deadline := time.Now().Add(d)
 	for time.Now().Before(deadline) {
-		terminal, err := pollGoExit(rs.cmd.Process.Pid)
-		if err != nil {
-			// Not waitable here: no longer ours to signal. The single
-			// Wait below reports what became of it.
+		terminal, err := pollGoExit(pid)
+		if errors.Is(err, syscall.ECHILD) {
 			owned = false
 			break
 		}
-		if terminal {
+		if err == nil && terminal {
 			exited = true
 			break
 		}
 		time.Sleep(time.Millisecond)
 	}
 	if !exited && owned {
-		// Still owned and unreaped, so the PID cannot have been reused.
-		_ = rs.cmd.Process.Kill()
+		timedOut = true
+		// The guard kill is decided on fresh evidence, not on an earlier
+		// observation.
+		terminal, err := pollGoExit(pid)
+		switch {
+		case errors.Is(err, syscall.ECHILD):
+			owned = false
+		case err != nil:
+			return nil, true, errors.New("supervisor " + strconv.Itoa(pid) + " cannot be confirmed alive and unreaped (" + err.Error() + "): left unsignalled and unwaited")
+		case terminal:
+			exited = true
+		}
 	}
-	err := rs.cmd.Wait()
 	if !exited && owned {
+		if verr := verifyGoChildDisposition(); verr != nil {
+			return nil, true, errors.New("guard kill of supervisor " + strconv.Itoa(pid) + " refused (" + verr.Error() + "): left unsignalled and unwaited")
+		}
+		if kerr := rs.cmd.Process.Kill(); kerr != nil {
+			return nil, true, errors.New("guard kill of supervisor " + strconv.Itoa(pid) + " failed (" + kerr.Error() + "): left unwaited")
+		}
+	}
+	return rs.cmd.Wait(), timedOut, nil
+}
+
+// exitCodeWithin waits at most d for the supervisor to exit. A supervisor
+// that keeps running after its FATAL frame never reached its stop and wait
+// path; one that died from a signal replaced its fatal exit status.
+func (rs *rawSup) exitCodeWithin(t *testing.T, d time.Duration) int {
+	t.Helper()
+	err, timedOut, endErr := rs.endSequentially(d)
+	if endErr != nil {
+		t.Fatalf("supervisor could not be ended safely within %s: %v", d, endErr)
+	}
+	if timedOut {
 		t.Fatalf("supervisor still running %s after its FATAL frame: it did not reach its stop and wait path", d)
 	}
 	var ee *exec.ExitError
