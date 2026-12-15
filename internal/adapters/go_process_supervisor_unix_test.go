@@ -1007,16 +1007,6 @@ func processEntryExists(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }
 
-// killGroupIfPresent stops the worker's group only while there is
-// positive evidence that it still exists: the worker's entry (alive or
-// unreaped) or a running group member. A numeric group id alone never
-// triggers a signal.
-func killGroupIfPresent(leader, member int) {
-	if processEntryExists(leader) || (member > 0 && processRunning(member)) {
-		syscall.Kill(-leader, syscall.SIGKILL)
-	}
-}
-
 // startBlockWorker completes the handshake with the block fixture.
 func startBlockWorker(t *testing.T, rs *rawSup) statFrame {
 	t.Helper()
@@ -1063,24 +1053,46 @@ func fullStderrPipe(t *testing.T) *os.File {
 // exitCodeWithin waits at most d for the supervisor to exit. A supervisor
 // that keeps running after its FATAL frame never reached its stop and wait
 // path; one that died from a signal replaced its fatal exit status.
+//
+// The wait is sequential, as in the product's own teardown: the exit is
+// observed without reaping until it is pending, and a timeout kills only a
+// supervisor that is still this test's unreaped direct child, so its PID is
+// reserved, and always before the single Wait. Wait and Kill never run at
+// the same time, nothing is signalled once the exit was observed or the
+// observation failed (ECHILD: the child is no longer ours to signal), and
+// Wait is called exactly once.
 func (rs *rawSup) exitCodeWithin(t *testing.T, d time.Duration) int {
 	t.Helper()
 	rs.waited = true
-	done := make(chan error, 1)
-	go func() { done <- rs.cmd.Wait() }()
-	select {
-	case err := <-done:
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() < 0 {
-			t.Fatalf("supervisor ended with %q, want its fatal exit status", ee.ProcessState.String())
+	exited, owned := false, true
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		terminal, err := pollGoExit(rs.cmd.Process.Pid)
+		if err != nil {
+			// Not waitable here: no longer ours to signal. The single
+			// Wait below reports what became of it.
+			owned = false
+			break
 		}
-		return exitCodeOf(t, err)
-	case <-time.After(d):
-		_ = rs.cmd.Process.Kill()
-		<-done
-		t.Fatalf("supervisor still running %s after its FATAL frame: it did not reach its stop and wait path", d)
-		return -1
+		if terminal {
+			exited = true
+			break
+		}
+		time.Sleep(time.Millisecond)
 	}
+	if !exited && owned {
+		// Still owned and unreaped, so the PID cannot have been reused.
+		_ = rs.cmd.Process.Kill()
+	}
+	err := rs.cmd.Wait()
+	if !exited && owned {
+		t.Fatalf("supervisor still running %s after its FATAL frame: it did not reach its stop and wait path", d)
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() < 0 {
+		t.Fatalf("supervisor ended with %q, want its fatal exit status", ee.ProcessState.String())
+	}
+	return exitCodeOf(t, err)
 }
 
 // assertWorkerStoppedSoon fails when the worker is still running shortly
@@ -1340,9 +1352,12 @@ func TestSupervisorRawGroupVerifyFailureIsFatalOnTheSessionSequence(t *testing.T
 	rs.expectStatSeq(t, statReady, 1, 5*time.Second)
 	rs.sendCtrl(t, ctrlStart, false)
 	worker, group := readyProcess(t, ready)
-	t.Cleanup(func() { killGroupIfPresent(worker, 0) })
 	child, childGroup := readyProcess(t, ready+".child")
-	t.Cleanup(func() { killGroupIfPresent(worker, child) })
+	// No cleanup signals the group by its numeric id: the supervisor owns
+	// the stop, and the descendant ends on its own after its lifetime (60 s)
+	// whether or not that stop runs. Every assertion below is decided within
+	// reapBound, far inside that lifetime, so the fixture's own exit can
+	// never pass for the supervisor's stop.
 	if group != worker || childGroup != worker {
 		t.Fatalf("worker %d (group %d) and its descendant %d (group %d) must share the worker's group", worker, group, child, childGroup)
 	}
