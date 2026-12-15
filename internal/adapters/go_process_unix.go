@@ -27,6 +27,19 @@ func newGoProcess(ctx context.Context, args ...string) *exec.Cmd {
 // supervisor start. It is nil in production and set only by tests.
 var testHookSupStarted func(pid int)
 
+// testHookSupFrame, when non-nil, receives every status frame decoded by
+// the status reader together with the sequence error that rejected it
+// (nil for an accepted frame). It is nil in production and set only by
+// tests; it runs on the status reader goroutine and must not block.
+var testHookSupFrame func(f statFrame, seqErr error)
+
+// observeStatFrame hands a decoded status frame to the test hook.
+func observeStatFrame(f statFrame, seqErr error) {
+	if testHookSupFrame != nil {
+		testHookSupFrame(f, seqErr)
+	}
+}
+
 // runGoProcess executes the worker described by cmd under the private
 // supervisor protocol. The parent owns the supervisor process exclusively;
 // the supervisor owns the worker exclusively.
@@ -272,8 +285,10 @@ func (s *supSpawn) run(ctx context.Context, out, stderr *goProcessOutput) error 
 				if derr := decodeSupFrame(line, &f); derr != nil {
 					ev.err = derr
 				} else if aerr := s.statSeq.accept(f.S); aerr != nil {
+					observeStatFrame(f, aerr)
 					ev.err = aerr
 				} else {
+					observeStatFrame(f, nil)
 					ev.frame = f
 				}
 			}

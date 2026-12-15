@@ -129,7 +129,7 @@ func runSupervisor(ctrl, stat *os.File) int {
 	if err != nil {
 		outW.Close()
 		errW.Close()
-		return supervisorFatal(stat, goCauseProtocol, 0)
+		return s.fatalExit(goCauseProtocol, 0)
 	}
 	if eof {
 		outW.Close()
@@ -139,7 +139,7 @@ func runSupervisor(ctrl, stat *os.File) int {
 	if aerr := s.ctrlSeq.accept(frame.S); aerr != nil {
 		outW.Close()
 		errW.Close()
-		return supervisorFatal(stat, goCauseProtocol, 0)
+		return s.fatalExit(goCauseProtocol, 0)
 	}
 	if frame.T == ctrlCancel {
 		outW.Close()
@@ -149,7 +149,7 @@ func runSupervisor(ctrl, stat *os.File) int {
 	if frame.T != ctrlStart {
 		outW.Close()
 		errW.Close()
-		return supervisorFatal(stat, goCauseProtocol, 0)
+		return s.fatalExit(goCauseProtocol, 0)
 	}
 	// Spawn the worker in its own verified process group. The command is
 	// deliberately context-less: the Go runtime kill/ErrWaitDelay path can
@@ -189,7 +189,13 @@ func runSupervisor(ctrl, stat *os.File) int {
 		// Group verification failed: stop what we own, wait once, fail.
 		s.groupStop()
 		s.soleWaitAndReport()
-		return supervisorFatal(stat, goCauseInternal, 0)
+		// errno carries the verification result on the status wire (0 when
+		// the pgid merely differs); the FATAL continues the session sequence.
+		errno := 0
+		if gerr != nil {
+			errno = int(errnoOf(gerr))
+		}
+		return s.fatalExit(goCauseInternal, errno)
 	}
 	outW.Close()
 	errW.Close()
@@ -539,8 +545,19 @@ func (s *supSession) completeStat(f statFrame) {
 	_ = s.sendStat(f)
 }
 
+// supervisorFatal reports a FATAL decided before the session exists. It is
+// the first frame on the status pipe and therefore carries sequence 1.
 func supervisorFatal(stat *os.File, cause string, errno int) int {
 	s := &supSession{stat: stat}
+	s.fatalStat(cause, errno)
+	return 126
+}
+
+// fatalExit reports a FATAL decided after READY on the live session, so the
+// frame continues the status sequence (sequence 2 during the START
+// handshake). It neither stops nor waits: a caller that owns a worker
+// stops and waits first. The report goes to the status pipe only.
+func (s *supSession) fatalExit(cause string, errno int) int {
 	s.fatalStat(cause, errno)
 	return 126
 }

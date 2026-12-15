@@ -68,6 +68,26 @@ func TestGoProcessFixture(t *testing.T) {
 			os.Exit(0)
 		}
 	}
+	if mode == "tree-ready" {
+		// A worker that leaves a live descendant in its own process group
+		// and exits at once: the descendant survives only for as long as
+		// nobody stops the group.
+		child := exec.Command(os.Args[0], "-test.run=^TestGoProcessFixture$")
+		child.Env = append(os.Environ(), "STATERIPPLE_PROCESS_FIXTURE=block", "STATERIPPLE_PROCESS_READY="+ready+".child", "STATERIPPLE_PROCESS_LIFETIME=60")
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		readyProcess(t, ready+".child")
+		group, err := syscall.Getpgid(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ready, []byte(fmt.Sprintf("%d %d", os.Getpid(), group)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(0)
+	}
 	group, err := syscall.Getpgid(os.Getpid())
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +129,14 @@ func TestGoProcessFixture(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		os.Exit(9)
 	}
-	time.Sleep(4 * time.Second)
+	// The default lifetime keeps every existing fixture unchanged. The
+	// group-verification regression asks for longer, so that a missing
+	// group stop cannot be masked by the descendant exiting on its own.
+	lifetime := 4 * time.Second
+	if seconds, err := strconv.Atoi(os.Getenv("STATERIPPLE_PROCESS_LIFETIME")); err == nil && seconds > 0 && seconds <= 300 {
+		lifetime = time.Duration(seconds) * time.Second
+	}
+	time.Sleep(lifetime)
 	os.Exit(0)
 }
 
