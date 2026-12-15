@@ -1,0 +1,269 @@
+name: F03 NF04 Hosted Diagnostic
+
+# Diagnostic-only workflow for the hosted macOS supervisor anomaly
+# (original run 48798723546, TestGoProcessNormalAndStartFailure/success).
+#
+# - Started only by a push to the dedicated diagnostic branch.
+# - Runs the existing darwin-nf04 gate (scripts/ci/gotest.sh) a bounded
+#   number of times on one macOS runner.
+# - Prints fixed-format diagnostic lines only. Raw wrapper output, raw test
+#   output, logs, paths, names and arguments never reach the job log.
+# - Uploads nothing. Changes no product, test, CI workflow or CI script.
+# - A successful job is not a Release Gate result.
+
+on:
+  push:
+    branches:
+      - diag/f03-nf04-hosted-20261215
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  GOPROXY: "off"
+  GOSUMDB: "off"
+  GOWORK: "off"
+  GIT_NO_LAZY_FETCH: "1"
+  GIT_OPTIONAL_LOCKS: "0"
+  GIT_TERMINAL_PROMPT: "0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  hosted-diag:
+    name: F03 NF04 hosted diagnostic (macos-15 arm64, go1.27.5)
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27.5"
+          check-latest: false
+          cache: false
+
+      - name: Verify environment
+        run: |
+          set -u
+          clean() {
+            case "$1" in
+              *[!A-Za-z0-9._-]*|"") echo unknown ;;
+              *) echo "$1" ;;
+            esac
+          }
+          gv="$(go version 2>/dev/null | awk '{print $3}')"
+          gos="$(go env GOOS 2>/dev/null)"
+          goarch="$(go env GOARCH 2>/dev/null)"
+          macos="$(sw_vers -productVersion 2>/dev/null || echo unknown)"
+          machine="$(uname -m 2>/dev/null || echo unknown)"
+          if command -v bash >/dev/null 2>&1; then bash_ok=yes; else bash_ok=no; fi
+          if command -v jq >/dev/null 2>&1; then jq_ok=yes; else jq_ok=no; fi
+          echo "F03-DIAG-ENV go=$(clean "$gv") goos=$(clean "$gos") goarch=$(clean "$goarch") macos=$(clean "$macos") machine=$(clean "$machine") bash=$bash_ok jq=$jq_ok"
+          rc=0
+          if [ "$gv" != "go1.27.5" ]; then
+            echo "F03-DIAG-ENV result=DIAGNOSTIC_BLOCKED reason=GO_VERSION_MISMATCH"
+            rc=1
+          fi
+          if [ "$gos" != "darwin" ] || [ "$goarch" != "arm64" ] || [ "$machine" != "arm64" ]; then
+            echo "F03-DIAG-ENV result=DIAGNOSTIC_BLOCKED reason=ARCH_MISMATCH"
+            rc=1
+          fi
+          if [ "$bash_ok" != "yes" ] || [ "$jq_ok" != "yes" ]; then
+            echo "F03-DIAG-ENV result=DIAGNOSTIC_BLOCKED reason=DEPENDENCY_MISSING"
+            rc=1
+          fi
+          exit "$rc"
+
+      - name: Bounded diagnostic trials
+        env:
+          GOTEST_ONLY_REQUIRED: "1"
+          REQUIRE_TESTS: >-
+            TestPreflightNativeCandidateExtensions TestPreflightNativeRegularFilesAllowed
+            TestPreflightNativeIgnoredCSourceFIFORejected TestPreflightNativeSymlinkToFIFORejected
+            TestPreflightNativeSkipsExcludedDirectoriesAndNames TestPreflightNativeViolationDiagnosticsDeterministic
+            TestPreflightNativeSysoFIFOUnchanged TestPreflightNativeUnrecognizedFIFOIgnored
+            TestPreflightProductionEntryLimit TestPreflightEntryLimitBoundary
+            TestNF04AnalyzeRejectsIgnoredNativeFIFOPreflight
+            TestLimitedBufferBoundary TestGoCommandWithTimeoutStreamBoundaries
+            TestNF04AnalyzeFinalListOutputLimitOverflow
+            TestGoProcessNormalAndStartFailure TestGoProcessCancellationKillsOwnedGroupOnly
+            TestGoProcessPipeHolderWaitIsBounded TestGoProcessCancellationAfterLeaderExit
+            TestGoProcessWaitCancelRace
+        run: |
+          set -u
+          umask 077
+
+          MAX_TRIALS=20
+          HOOK_LINE_CAP=20
+          LABEL=darwin-nf04
+          TARGET='TestGoProcessNormalAndStartFailure/success'
+          base="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+
+          finish() {
+            echo "F03-DIAG-SUMMARY result=$1 trials=$2 passes=$3 stop_reason=$4"
+            exit "$5"
+          }
+
+          work="$(mktemp -d "$base/f03-diag.XXXXXXXX")" || finish DIAGNOSTIC_BLOCKED 0 0 TEMP_AREA_CREATE_FAILED 2
+          trap 'rm -rf "$work"' EXIT
+
+          if ! command -v jq >/dev/null 2>&1; then
+            finish DIAGNOSTIC_BLOCKED 0 0 JQ_MISSING 2
+          fi
+
+          # Self-test of the private capture. The real step summary must not change.
+          real_summary="${GITHUB_STEP_SUMMARY:-}"
+          summary_before=-1
+          if [ -n "$real_summary" ] && [ -f "$real_summary" ]; then
+            summary_before="$(wc -c <"$real_summary" | tr -d ' ')"
+          fi
+          st="$work/selftest"
+          mkdir -p "$st/runner-temp" || { echo "F03-DIAG-SUMMARY result=DIAGNOSTIC_BLOCKED trials=0 passes=0 stop_reason=CAPTURE_SETUP_FAILED"; exit 2; }
+          (
+            cd "$GITHUB_WORKSPACE" || exit 1
+            RUNNER_TEMP="$st/runner-temp" GITHUB_STEP_SUMMARY="$st/step-summary.md" \
+              bash -c 'echo probe-out; echo probe-err >&2; echo probe-sum >>"$GITHUB_STEP_SUMMARY"; echo probe-file >"$RUNNER_TEMP/probe"' \
+              >"$st/wrapper.stdout" 2>"$st/wrapper.stderr"
+            echo $? >"$st/wrapper.exit"
+          )
+          summary_after=-1
+          if [ -n "$real_summary" ] && [ -f "$real_summary" ]; then
+            summary_after="$(wc -c <"$real_summary" | tr -d ' ')"
+          fi
+          if [ ! -d "$st/runner-temp" ] \
+            || [ "$(cat "$st/wrapper.stdout" 2>/dev/null)" != "probe-out" ] \
+            || [ "$(cat "$st/wrapper.stderr" 2>/dev/null)" != "probe-err" ] \
+            || [ "$(cat "$st/wrapper.exit" 2>/dev/null)" != "0" ] \
+            || [ "$(cat "$st/step-summary.md" 2>/dev/null)" != "probe-sum" ] \
+            || [ "$(cat "$st/runner-temp/probe" 2>/dev/null)" != "probe-file" ] \
+            || [ "$summary_before" != "$summary_after" ]; then
+            finish DIAGNOSTIC_BLOCKED 0 0 CAPTURE_SETUP_FAILED 2
+          fi
+
+          hook_filter='
+            select((.Action? // "") == "output")
+            | (.Output? // "")
+            | split("\n")[]
+            | select(test("^sup-fatal-frame: s=-?[0-9]{1,6} cause=(internal|protocol|ipc|observer|echild|other) errno=-?[0-9]{1,6} accepted=(yes|no)$"))
+            | capture("^sup-fatal-frame: s=(?<s>-?[0-9]{1,6}) cause=(?<c>internal|protocol|ipc|observer|echild|other) errno=(?<e>-?[0-9]{1,6}) accepted=(?<a>yes|no)$")
+            | "\(.s) \(.c) \(.e) \(.a)"'
+          target_filter='
+            select((.Test? // "") == $t)
+            | select(((.Action? // "") == "pass") or ((.Action? // "") == "fail"))
+            | .Action'
+
+          passes=0
+          trials=0
+          n=0
+          result=""
+          stop_reason=""
+
+          while [ "$n" -lt "$MAX_TRIALS" ]; do
+            n=$((n + 1))
+            trials=$n
+            t="$work/trial-$(printf '%02d' "$n")"
+            if ! mkdir -p "$t/runner-temp"; then
+              trials=$((n - 1))
+              result=DIAGNOSTIC_BLOCKED
+              stop_reason=TEMP_AREA_CREATE_FAILED
+              break
+            fi
+
+            (
+              cd "$GITHUB_WORKSPACE" || { echo 127 >"$t/wrapper.exit"; exit 0; }
+              RUNNER_TEMP="$t/runner-temp" GITHUB_STEP_SUMMARY="$t/step-summary.md" \
+                bash scripts/ci/gotest.sh darwin-nf04 -count=1 -timeout=10m ./... >"$t/wrapper.stdout" 2>"$t/wrapper.stderr"
+              echo $? >"$t/wrapper.exit"
+            )
+
+            wexit="$(cat "$t/wrapper.exit" 2>/dev/null || echo UNKNOWN)"
+            case "$wexit" in
+              ''|*[!0-9]*) finish DIAGNOSTIC_BLOCKED "$trials" "$passes" WRAPPER_EXIT_UNKNOWN 2 ;;
+            esac
+            if [ "$wexit" -eq 0 ]; then gate=PASS; else gate=FAIL; fi
+
+            jsonl="$t/runner-temp/gotest-$LABEL.jsonl"
+            if [ ! -f "$jsonl" ]; then
+              echo "F03-DIAG attempt=$n wrapper_exit=$wexit gate=$gate target_success=UNKNOWN observation=UNPARSEABLE hook_matches=0"
+              result=DIAGNOSTIC_BLOCKED
+              stop_reason=JSONL_MISSING
+              break
+            fi
+
+            jq -r "$hook_filter" "$jsonl" >"$t/hook-matches.txt" 2>/dev/null
+            rc1=$?
+            jq -r --arg t "$TARGET" "$target_filter" "$jsonl" >"$t/target.txt" 2>/dev/null
+            rc2=$?
+            if [ "$rc1" -ne 0 ] || [ "$rc2" -ne 0 ]; then
+              echo "F03-DIAG attempt=$n wrapper_exit=$wexit gate=$gate target_success=UNKNOWN observation=UNPARSEABLE hook_matches=0"
+              result=DIAGNOSTIC_BLOCKED
+              stop_reason=JSONL_UNPARSEABLE
+              break
+            fi
+
+            target=NOT_OBSERVED
+            tf="$(grep -cx 'fail' "$t/target.txt" 2>/dev/null)"; [ -n "$tf" ] || tf=0
+            tp="$(grep -cx 'pass' "$t/target.txt" 2>/dev/null)"; [ -n "$tp" ] || tp=0
+            if [ "$tf" -gt 0 ]; then
+              target=FAIL
+            elif [ "$tp" -gt 0 ]; then
+              target=PASS
+            fi
+
+            count=0
+            obs=NO_MATCH
+            hook_lines=()
+            while IFS=' ' read -r s c e a; do
+              [ -n "${s:-}" ] || continue
+              if [ "$count" -ge "$HOOK_LINE_CAP" ]; then
+                hook_lines+=("F03-DIAG attempt=$n hook_matches=TRUNCATED")
+                break
+              fi
+              count=$((count + 1))
+              obs=HOOK_FORMAT_MATCH
+              seq_v=UNKNOWN
+              if [ "${s:0:1}" != "-" ] && [ "$s" -ge 0 ] && [ "$s" -le 1000 ]; then seq_v="$s"; fi
+              errno_v=UNKNOWN
+              if [ "$e" -ge -4095 ] && [ "$e" -le 4095 ]; then errno_v="$e"; fi
+              hook_lines+=("F03-DIAG attempt=$n seq=$seq_v cause=$c errno=$errno_v accepted=$a provenance=UNVERIFIED")
+            done <"$t/hook-matches.txt"
+
+            echo "F03-DIAG attempt=$n wrapper_exit=$wexit gate=$gate target_success=$target observation=$obs hook_matches=$count"
+            for line in ${hook_lines[@]+"${hook_lines[@]}"}; do
+              echo "$line"
+            done
+
+            if [ "$wexit" -ne 0 ]; then
+              if [ "$target" = FAIL ]; then
+                result=TARGET_FAILURE_OBSERVED
+                stop_reason=TARGET_FAILURE
+              else
+                result=OTHER_FAILURE
+                stop_reason=GATE_OR_OTHER_TEST_FAILURE
+              fi
+              break
+            fi
+            if [ "$target" != PASS ]; then
+              result=DIAGNOSTIC_BLOCKED
+              stop_reason=TARGET_NOT_OBSERVED
+              break
+            fi
+            passes=$((passes + 1))
+          done
+
+          if [ -z "$result" ]; then
+            result=NOT_REPRODUCED
+            stop_reason=MAX_TRIALS_REACHED
+          fi
+          case "$result" in
+            NOT_REPRODUCED) code=0 ;;
+            DIAGNOSTIC_BLOCKED) code=2 ;;
+            *) code=1 ;;
+          esac
+          finish "$result" "$trials" "$passes" "$stop_reason" "$code"
