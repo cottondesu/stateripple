@@ -1104,9 +1104,11 @@ func (rs *rawSup) endSequentially(d time.Duration) (waitErr error, timedOut bool
 	return rs.cmd.Wait(), timedOut, nil
 }
 
-// exitCodeWithin waits at most d for the supervisor to exit. A supervisor
-// that keeps running after its FATAL frame never reached its stop and wait
-// path; one that died from a signal replaced its fatal exit status.
+// exitCodeWithin observes the supervisor for up to d and then waits for it
+// once; like every wait here, that final Wait depends on OS progress and has
+// no bound of its own. A supervisor still running when d expires never
+// reached its stop and wait path; one that died from a signal replaced its
+// fatal exit status.
 func (rs *rawSup) exitCodeWithin(t *testing.T, d time.Duration) int {
 	t.Helper()
 	err, timedOut, endErr := rs.endSequentially(d)
