@@ -87,7 +87,7 @@ jobs:
       - name: Build the CLI
         run: |
           go build -trimpath -o "$RUNNER_TEMP/stateripple" ./cmd/stateripple
-          test "$("$RUNNER_TEMP/stateripple" version)" = "stateripple v0.1.1"
+          test "$("$RUNNER_TEMP/stateripple" version)" = "stateripple v0.1.2"
 
       - name: go test
         env:
@@ -224,6 +224,9 @@ jobs:
             TestGenericMatchesReferenceWhenRandomGraphs TestGenericLargeSparseGraph
             TestGenericDeterminismWhenInputOrderChanges TestNormalizeAcceptsGenericVocabulary
             TestIncompleteWhenUpdateLimitReached
+            TestReportBudgetChargeProperty TestReportBudgetAccountsEveryOccurrence
+            TestReportBudgetPathBoundaries TestReportBudgetStringOverflowViaCauses
+            TestReportBudgetConstants TestRunRejectsOverBudgetAtRealLimits
         run: scripts/ci/gotest.sh generic-graph -count=1 -timeout=5m ./...
 
       - name: Snapshot golden and hash
@@ -233,6 +236,7 @@ jobs:
             TestChainGoldenWhenSnapshotLoaded TestJSONGoldenEmptyReport
             TestSimulateGoldenJSON TestHashWhenDefaultsNormalized
             TestDeterminismWhenInputOrderChanges TestDeterminismWhenRunRepeats
+            TestReportBudgetPreservesV011CanonicalOutputAndHash
         run: scripts/ci/gotest.sh snapshot-golden -count=1 -timeout=5m ./...
 
       - name: Git-free acceptance
@@ -252,6 +256,11 @@ jobs:
             TestOfflineEnvironment TestAnalyzeReportsInheritedGoPolicy
             TestInheritedGoPolicyClearedBeforeTests TestAnalyzeRejectsHiddenHeadMismatch
             TestHeadVerificationAcrossReadBufferBoundaries
+            TestFormerEmbedOwnersWorkBoundaryMultiPatternAncestor TestFormerEmbedOwnersCallLimitBeforeExecution
+            TestFormerEmbedOwnersNeverReturnsPartialMap TestFormerEmbedOwnersDeterministicUnderLimits
+            TestFormerEmbedOwnersRetainsNonSeedOwners TestFormerEmbedOwnersCancellation
+            TestAnalyzeBaseEmbedWorkLimitIsIncomplete TestAnalyzeBaseEmbedWorkLimitAfterMatchDiscardsPartial
+            TestAnalyzePreservesNonSeedFormerOwnerClassification
         run: scripts/ci/gotest.sh offline-security -count=1 -timeout=5m ./...
 
       - name: Output safety and No-Clobber
@@ -266,6 +275,7 @@ jobs:
             TestSimulateRejectsInputSymlinkAliasAsOutput TestSimulateRejectsDirectoryAsOutput
             TestSimulateRejectsMissingOutputDirectory TestSimulateRejectsOutputSymlinkWithoutChangingTarget
             TestReportFailureStagesNeverPublishPartialOutput TestPathDiagnosticsEscapeHostileFileNames
+            TestSimulateRejectsOverBudgetReport
         run: scripts/ci/gotest.sh output-safety -count=1 -timeout=5m ./...
 
       # Initial failures may contain test output; retain for 7 days only.
@@ -473,7 +483,7 @@ jobs:
       - name: Build the CLI
         run: |
           go build -trimpath -o "$RUNNER_TEMP/stateripple" ./cmd/stateripple
-          test "$("$RUNNER_TEMP/stateripple" version)" = "stateripple v0.1.1"
+          test "$("$RUNNER_TEMP/stateripple" version)" = "stateripple v0.1.2"
 
       - name: go test
         env:

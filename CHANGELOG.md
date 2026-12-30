@@ -1,6 +1,14 @@
 # Changelog
 
-## v0.1.1 (unreleased)
+## v0.1.2 - 2026-12-30
+
+Availability hardening for report construction (`simulate` / `analyze`) and historical `//go:embed` matching (`analyze`). Snapshot/report schema 1, `risk-propagation-v1`, canonical JSON/Text report bytes and `input_sha256` for all within-limit inputs, exit-code meanings, No-Clobber publication, offline Git/Go policy, NF-04, F-03, RR-06 and the skip contract are unchanged.
+
+- Report generation aggregate budget: `risk.Run` enforces a shared pre-allocation budget across wave 0, propagation waves and final cells of at most 250,000 `report.Cause` entries (`MaxReportCauses`) and 16 MiB (`MaxReportStringBytes = snapshot.MaxInputBytes`) of snapshot-derived string bytes as emitted (charging each `cell.Seeds` list once and each emitted `Cause` / `Change` / `Cell` / `TestTarget` string occurrence once, accounting for JSON HTML/control escaping including 2-byte `\b` and `\f` and Text `QuoteToGraphic` escaping). Inputs whose reports exceed either bound fail closed with exit 1, producing no stdout report and creating or modifying no `--out` file. No strict process-RSS ceiling is claimed.
+- Historical base-embed matching budget and cancellation: `analyze` iterates base `//go:embed` sources in deterministic sorted path order, polls `ctx.Err()` at entry, periodically during package-directory and key setup, immediately before and after `sort.Strings` (standard sorting itself is non-preemptible mid-call), and every `2^20` charged units during matching, and bounds cumulative matching work at `2^33` units (`8,589,934,592`) with a `2^25`-unit per-call ceiling on `filepath.Rel` (`3*(len(dir)+len(changed))+64`) and `path.Match` (`(len(pattern)+1)*(len(candidate)+1)`) plus `8,192` units per retained owner entry (no separate raw-owner cap is added; `snapshot.Normalize` retains the `MaxSeeds` check, and non-seed owner classifications are preserved). Exceeding the matching work budget (or the per-call ceiling) discards partial matches (`former == nil`), records a completeness warning, keeps unowned documents `unknown` rather than `excluded_document`, and exits 2 (`incomplete`); context cancellation remains fatal (exit 1, NF-04). Indicative matching times are reference-machine measurements, not guaranteed execution-time bounds.
+- Version display: CLI `help` and `version` now identify v0.1.2. The ordinary Text report keeps its legacy `StateRipple v0.1.0` heading so report bytes stay unchanged.
+
+## v0.1.1
 
 Reliability of the optional Git + Go adapter (`analyze`) around special inputs and interrupted Go commands. Snapshot input, schema 1, `risk-propagation-v1`, canonical JSON/Text report bytes, hashes, exit-code meanings and the Git/Go acquisition policy are unchanged.
 
@@ -15,7 +23,7 @@ Reliability of the optional Git + Go adapter (`analyze`) around special inputs a
 - Version display: CLI `help` and `version` now identify v0.1.1. The ordinary Text report keeps its legacy `StateRipple v0.1.0` heading so report bytes stay unchanged.
 - NEW-01 streamed `git cat-file --batch` reading is deferred to v0.1.2 and is not implemented. NF-03/05/06/07 remain assessment-only with unchanged behavior.
 - Compatibility boundary: the separate `stateripple-skill` package 0.1.1 pins CLI v0.1.0 exactly and does not automatically accept this CLI v0.1.1.
-- Local unit, race, shuffle, available platform execution and performance results are recorded in [docs/VALIDATION.md](docs/VALIDATION.md). Completed independent reviews led to the maintainer decisions D1–D4 (2026-11-06) and the conditional acceptance D3-B (2026-11-09); release approval has not been granted. Unexecuted native/toolchain environments remain explicitly unverified.
+- Local unit, race, shuffle, available platform execution and performance results are recorded in [docs/VALIDATION.md](docs/VALIDATION.md). Completed independent reviews led to the maintainer decisions D1–D4 (2026-11-06) and the conditional acceptance D3-B (2026-11-09); the maintainer granted release approval for v0.1.1 on 2026-12-16, subject to the documented conditions of use. Unexecuted native/toolchain environments remain explicitly unverified.
 
 - Process-handling risk scope: the supervisor design's safety contract is conditional — no external reapers or debuggers attached, no in-process SIGCHLD changes, pidfd-permitting sandbox on Linux where applicable — and residual windows (collection-to-learning gaps, PID/PGID reuse after a full reap, orphaned workers after a supervisor kill, no time bound if the OS stops progressing) are documented, accepted risks rather than eliminated ones (conditionally accepted, D3-B 2026-11-09). Verified platforms: macOS/arm64 and Linux/arm64; see the README platform-support section.
 

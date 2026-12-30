@@ -9,6 +9,10 @@ import (
 )
 
 func Run(input snapshot.Snapshot) (report.Report, error) {
+	return run(input, defaultReportBudget())
+}
+
+func run(input snapshot.Snapshot, budget *reportBudget) (report.Report, error) {
 	s, err := snapshot.Normalize(input)
 	if err != nil {
 		return report.Report{}, err
@@ -48,11 +52,12 @@ func Run(input snapshot.Snapshot) (report.Report, error) {
 		if value > 0 {
 			g := 0
 			first[i] = &g
-			causes := []report.Cause{}
-			for _, seed := range r.seeds[i] {
-				if seed.Risk == value {
-					causes = append(causes, report.Cause{Source: seed.ID, Reason: seed.Reason})
-				}
+			if err := budget.addString(s.Nodes[i].ID); err != nil {
+				return report.Report{}, err
+			}
+			causes, err := r.seedCauses(i, value, budget)
+			if err != nil {
+				return report.Report{}, err
 			}
 			initialWave.Changes = append(initialWave.Changes, report.Change{ID: s.Nodes[i].ID, Before: 0, After: value, Causes: causes})
 		}
@@ -68,7 +73,14 @@ func Run(input snapshot.Snapshot) (report.Report, error) {
 				g := wave.Generation
 				first[c.Index] = &g
 			}
-			w.Changes = append(w.Changes, report.Change{ID: s.Nodes[c.Index].ID, Before: c.Before, After: c.After, Causes: r.causes(c.Index, c.After, previous)})
+			if err := budget.addString(s.Nodes[c.Index].ID); err != nil {
+				return report.Report{}, err
+			}
+			causes, err := r.causes(c.Index, c.After, previous, budget)
+			if err != nil {
+				return report.Report{}, err
+			}
+			w.Changes = append(w.Changes, report.Change{ID: s.Nodes[c.Index].ID, Before: c.Before, After: c.After, Causes: causes})
 		}
 		for _, c := range wave.Changes {
 			previous[c.Index] = c.After
@@ -77,8 +89,29 @@ func Run(input snapshot.Snapshot) (report.Report, error) {
 	}
 	for i, n := range s.Nodes {
 		value := result.State[i]
-		out.Cells = append(out.Cells, report.Cell{ID: n.ID, Kind: n.Kind, Risk: value, Seeds: r.seeds[i], FirstActiveGeneration: first[i], Causes: r.causes(i, value, result.State)})
+		if err := budget.addString(n.ID); err != nil {
+			return report.Report{}, err
+		}
+		if err := budget.addString(n.Kind); err != nil {
+			return report.Report{}, err
+		}
+		for _, seed := range r.seeds[i] {
+			if err := budget.addString(seed.ID); err != nil {
+				return report.Report{}, err
+			}
+			if err := budget.addString(seed.Reason); err != nil {
+				return report.Report{}, err
+			}
+		}
+		causes, err := r.causes(i, value, result.State, budget)
+		if err != nil {
+			return report.Report{}, err
+		}
+		out.Cells = append(out.Cells, report.Cell{ID: n.ID, Kind: n.Kind, Risk: value, Seeds: r.seeds[i], FirstActiveGeneration: first[i], Causes: causes})
 		if n.Kind == "test" && value > 0 {
+			if err := budget.addString(n.ID); err != nil {
+				return report.Report{}, err
+			}
 			out.TestTargets = append(out.TestTargets, report.TestTarget{ID: n.ID, Risk: value})
 		}
 	}
