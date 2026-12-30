@@ -123,7 +123,15 @@ func Analyze(ctx context.Context, root, base string) (collected snapshot.Snapsho
 		for _, change := range m.Changes {
 			paths = append(paths, change.Path)
 		}
-		former = formerEmbedOwners(root, packages, patterns, paths)
+		var merr error
+		former, merr = formerEmbedOwners(ctx, root, packages, patterns, paths)
+		if merr != nil {
+			if ctx.Err() != nil {
+				return snapshot.Snapshot{}, m, errors.Join(ctx.Err(), merr)
+			}
+			former = nil
+			m.warn("base embed analysis incomplete: " + merr.Error())
+		}
 	}
 	classify(root, &s, packages, &m, former)
 	if err := verifyHeadFiles(ctx, root, inputs, &m); err != nil {

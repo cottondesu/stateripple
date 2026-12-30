@@ -31,7 +31,7 @@ All object fields above are required except `max_generations`. Field names are c
 | JSON nesting depth | 16 |
 | Update count | 1,024 |
 
-These initial bounds allow sizable sparse projects while bounding input allocation and iteration. They are resource limits, not performance guarantees. Edge endpoints must refer to validated IDs; kinds are validated strings, not enumerations. Snapshot reading uses a limited reader before JSON decoding, and token scanning checks array cardinality before allocating decoded object arrays.
+These initial bounds allow sizable sparse projects while bounding input allocation and iteration. They are resource limits, not performance guarantees. Edge endpoints must refer to validated IDs; kinds are validated strings, not enumerations. Snapshot reading uses a limited reader before JSON decoding, and token scanning checks array cardinality before allocating decoded object arrays. Report construction additionally enforces a pre-allocation aggregate budget across wave 0, propagation waves and final cells of at most 250,000 `Cause` entries and 16 MiB (16,777,216 bytes) of snapshot-derived string output as emitted (accounting for JSON and Text escaping); exceeding either bound returns an execution error (exit 1) with no report published, while within-budget canonical bytes and `input_sha256` are unchanged (no strict process-RSS bound is claimed).
 
 ### Normalization
 

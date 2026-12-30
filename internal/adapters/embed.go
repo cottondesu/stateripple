@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -144,16 +145,92 @@ func embedPatterns(text string) ([]string, error) {
 	return patterns, nil
 }
 
-func formerEmbedOwners(root string, packages []goPackage, patterns map[string][]string, changes []string) map[string][]owner {
+const (
+	embedWorkLimit      int64 = 1 << 33
+	embedCallLimit      int64 = 1 << 25
+	embedCancelInterval int64 = 1 << 20
+	embedOwnerWork      int64 = 1 << 13
+)
+
+var errEmbedMatchWork = errors.New("embed match work limit exceeded")
+
+type embedLimits struct {
+	workLimit      int64
+	callLimit      int64
+	cancelInterval int64
+	ownerWork      int64
+}
+
+func defaultEmbedLimits() embedLimits {
+	return embedLimits{
+		workLimit:      embedWorkLimit,
+		callLimit:      embedCallLimit,
+		cancelInterval: embedCancelInterval,
+		ownerWork:      embedOwnerWork,
+	}
+}
+
+func formerEmbedOwners(ctx context.Context, root string, packages []goPackage, patterns map[string][]string, changes []string) (map[string][]owner, error) {
+	return matchFormerEmbeds(ctx, root, packages, patterns, changes, defaultEmbedLimits())
+}
+
+func matchFormerEmbeds(ctx context.Context, root string, packages []goPackage, patterns map[string][]string, changes []string, limits embedLimits) (map[string][]owner, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("match base embeds: %w", err)
+	}
 	dirs := map[string]goPackage{}
-	for _, p := range packages {
+	for i, p := range packages {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("match base embeds: %w", err)
+			}
+		}
 		rel, err := filepath.Rel(root, p.Dir)
 		if err == nil {
 			dirs[filepath.ToSlash(rel)] = p
 		}
 	}
+	keys := make([]string, 0, len(patterns))
+	keyIdx := 0
+	for source := range patterns {
+		if keyIdx&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, fmt.Errorf("match base embeds: %w", err)
+			}
+		}
+		keys = append(keys, source)
+		keyIdx++
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("match base embeds: %w", err)
+	}
+	sort.Strings(keys)
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("match base embeds: %w", err)
+	}
+
+	var used, sinceCheck int64
+	charge := func(units int64, checkCall bool) error {
+		if (checkCall && units > limits.callLimit) || units > limits.workLimit-used {
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("match base embeds: %w", err)
+			}
+			return fmt.Errorf("base embed match work limit %d exceeded: %w", limits.workLimit, errEmbedMatchWork)
+		}
+		used += units
+		sinceCheck += units
+		if limits.cancelInterval > 0 && sinceCheck >= limits.cancelInterval {
+			sinceCheck = 0
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("match base embeds: %w", err)
+			}
+		}
+		return nil
+	}
+
 	result := map[string][]owner{}
-	for source, patterns := range patterns {
+	for _, source := range keys {
+		sourcePatterns := patterns[source]
 		dir := path.Dir(source)
 		p, known := dirs[dir]
 		target := owner{classification: "former_embed", risk: 3}
@@ -169,26 +246,44 @@ func formerEmbedOwners(root string, packages []goPackage, patterns map[string][]
 			}
 		}
 		for _, changed := range changes {
+			relUnits := int64(3)*(int64(len(dir))+int64(len(changed))) + 64
+			if err := charge(relUnits, true); err != nil {
+				return nil, err
+			}
 			relative, err := filepath.Rel(filepath.FromSlash(dir), filepath.FromSlash(changed))
 			if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 				continue
 			}
 			relative = filepath.ToSlash(relative)
-			for _, pattern := range patterns {
+			for _, pattern := range sourcePatterns {
 				pattern = strings.TrimPrefix(pattern, "all:")
+				pLen := int64(len(pattern)) + 1
 				matched := false
 				for candidate := relative; candidate != "."; candidate = path.Dir(candidate) {
+					cLen := int64(len(candidate)) + 1
+					if pLen > limits.callLimit || cLen > limits.callLimit || pLen > limits.callLimit/cLen {
+						if err := ctx.Err(); err != nil {
+							return nil, fmt.Errorf("match base embeds: %w", err)
+						}
+						return nil, fmt.Errorf("base embed match work limit %d exceeded: %w", limits.workLimit, errEmbedMatchWork)
+					}
+					if err := charge(pLen*cLen, true); err != nil {
+						return nil, err
+					}
 					if ok, err := path.Match(pattern, candidate); err != nil || ok {
 						matched = true
 						break
 					}
 				}
 				if matched {
+					if err := charge(limits.ownerWork, false); err != nil {
+						return nil, err
+					}
 					result[changed] = append(result[changed], target)
 					break
 				}
 			}
 		}
 	}
-	return result
+	return result, nil
 }

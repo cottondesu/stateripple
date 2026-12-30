@@ -1,4 +1,4 @@
-# StateRipple v0.1.1
+# StateRipple v0.1.2
 
 [English](README.md)
 
@@ -14,7 +14,7 @@ Riskは伝播した優先度であり、確率ではありません。Risk=0は�
 
 ## ビルドと実行
 
-Go 1.26以降を使い、ローカルのチェックアウトでビルドします（対象系列は1.26と1.27。Go 1.23〜1.25ではStateRipple v0.1.1をビルドできません）。
+Go 1.26以降を使い、ローカルのチェックアウトでビルドします（対象系列は1.26と1.27。Go 1.23〜1.25ではStateRipple v0.1.1以降をビルドできません）。
 
 ```sh
 go build -o stateripple ./cmd/stateripple
@@ -109,22 +109,24 @@ A → B → C → DでAを3にすると、最終Riskは3、2、1、0です。自
 
 base embed解析はNUL区切りの`ls-tree`でbaseツリーを列挙し、通常の全`.go` blobをOID指定の`cat-file blob`で1つずつ読み取ります。欠落blobがあっても別ソースが一致するとexit 0になる`git grep`への依存を解消しました。存在確認だけでは内容の読み取り成功を証明できません。全必要ソースの読み取り・対象コメント解析が成功するまでbase分類を採用せず、各失敗を診断します。有効な現在グラフがある場合はincomplete/exit 2、継続不能ならerror/exit 1です。base完全性が未確認の未所有文書は`excluded_document`でなく`unknown`とします。baseツリー上の`.go`で終わるsymlinkも未対応のbaseソースとしてbase embed解析をincompleteにします。完全なbaseでは従来の`former_embed`分類を維持します。partial cloneは解析に必要なcommit/treeと全base Go blobをローカルに保持する必要があります。欠落を補完せず、暗黙fetchしません。混在欠落fixtureでobject store不変とfetch試行0を検証しています。
 
+base embed照合はbaseのembedソースを決定的なソート済みパス順で走査し、ディレクトリ・キー準備ループと整列前後および照合中`2^20`作業単位ごとにcontext取消を確認したうえで、累積作業量を`2^33`単位（`8,589,934,592`）、単一の`filepath.Rel`／`path.Match`呼び出し上限を`2^25`単位（保持owner 1件あたり`8,192`単位）に制限します。作業量上限（または単一呼び出し上限）超過時は部分一致結果を破棄してwarningを記録し、未確認の文書を`unknown`に保ったままincomplete（exit 2）とします（非Seed ownerに対する新規拒否は導入せず、context取消は従来どおり致命的exit 1です）。また、Report構築時にはwave 0・伝播wave・最終cellの全経路共通で割当前に累積予算（`Cause`上限`250,000`件、およびJSON/Textのエスケープ増幅を考慮したSnapshot由来出力文字列予算`16 MiB`＝`16,777,216`バイト）を適用し、超過時はReportや新しい`--out`ファイルを一切生成せずexit 1で失敗します（上限内の出力バイト列・hashは不変であり、厳密なプロセスRSS上限は保証しません）。
+
 JSONとTextは同じ出力パス検査を使用します。既存directoryは末尾セパレーターの有無にかかわらず拒否し、directory/dangling symlinkと`.`・`..`も拒否します。OSのパス区切り文字で終わる引数は、存在しないパスも含め正規化前に拒否します。末尾区切りを削除して別の出力先へ読み替えません。新規ファイル限定のatomic No-Clobber公開は維持します。
 
 親パスは元の表記のまま解決します。`nx`が存在しない`nx/../report.json`はエラーとなり、directory symlinkに続く`..`はsymlink先を基準に解決します。実際の出力先にある既存entryも保護します。安定した信頼できるdirectoryが必要という制約は残ります。
 
-次のP3のうち、NF-04はv0.1.1（未リリース）で対応し、残りは未修正です。
+既知のP3制約とv0.1.2時点の状態は次のとおりです（NF-04はv0.1.1で対応済み、残りは未修正）。
 
 | Finding | 現在の動作と回避策 |
 |---|---|
 | NF-03 | 無関係な文書を含む全tracked symlinkを検査します。directory/dangling targetはerror、通常targetはincompleteです。通常ファイルのcheckoutを使用してください。 |
-| NF-04 | v0.1.1（未リリース）では、Goコマンドの前にメタデータのみの候補preflightを実行します。下記のGoおよびnative sourceの通常名候補（先頭が`.`/`_`でない）はstatで検査し、内容は開きません。非ルートの`.`/`_`開始directory、`testdata`、`vendor`、`.git`、nested module配下は除外し、ルートmoduleは必ず検査します。特殊・dangling・不明な入力はexit 1でfail closedし、Reportは出力しません。走査は遭遇250,000 entryを上限とします。各`go`コマンドは300秒の期限と2秒のpipe WaitDelayを持ち、公開flagや環境変数の設定はありません。macOS/Linuxでは各`go`コマンドを専用のprivate supervisor配下で実行します。supervisorはStateRippleバイナリ自身をsupervisor roleとして再実行した子process（予約済み環境変数`SR_F03_ROLE`/`SR_F03_NONCE`でのみ起動し、protocol descriptorがpipeでなければstderr 1行の理由付きexit 125で拒否）であり、自身のprocess group内で実際の`go`コマンドを第二の専用process groupの直接子として起動します。workerのwaitもsignalもsupervisorだけが行います。exitをreapなしで観測し（`waitid` `WNOWAIT`）、signal権限が有効な間のみ所有groupへSIGKILLし、単一のwait完了後は二度とsignalせず、外部回収を検出した時点（観測点での`ECHILD`。検出は観測点の配置に依存し、全知ではありません）以降も恒久的にsignalを停止します（当該経路は致命的exit 125として報告）。supervisorは回収したworker終了状態を自身のexitにmirrorし（同一exit code、またはsignal dispositionを既定に戻してから同一signal）、CLIは報告された完了状態をframe順序と無関係に検証し（cause/`ECHILD`/未回収/重複は致命的）、supervisor自身の終了状態との一致を要求します。CLI自身は`go`processへsignalせず、supervisor teardownは単一goroutineで順次実行します（10秒のguard内でreapなし観測し、未終端の場合のみkill、その後に単一の`Wait`）。これにより親側のkill/wait競合を排除します。他OSはstub supervisor role付きの直接子cancelを維持します。取消時はフェーズごとにsupervisor進行の待機を制限します。取消後にsupervisorがそれ以上進行しない実行ループ中の取消は、30秒の進行期限と2秒のpipe deadline、10秒のteardown guardで抑えられます（SIGSTOP中のsupervisorで実測約42秒）。一方、取消後にsupervisorがfinalizationへ進行した場合や、finalization/drain中に初めて観測された取消は、それらの待機では抑えられず、実測66〜68秒、合成上限は約70秒です。無取消の本番経路は各コマンド300秒の期限にこれらのフェーズが加算され、SIGSTOP中のsupervisorで実測約342秒、合成上限は約370秒です（約372秒という従来の表記は本番の300秒期限を持たないテスト専用構成の値でした）。これらはカーネル進行を前提としたフェーズ依存の実測値であり保証上限ではありません。一律の取消時間契約はmaintainerの決定待ちです（G4）。CLIがSIGKILLされるとsupervisorが制御pipeのEOFを検出してworker groupを停止・回収し終了します。supervisor自身がkillされた場合、workerはCLIからsignalされず（CLIはworker PIDを所有しない）自力で終了し、StateRippleは回収しません（Decision 3残留）。旧来の観測エラー時PID安全性欠陥（F-03）は本設計で対処済みであり、解除は独立再review待ちです。timeout/取消は致命的なexit 1で、部分Go JSONは破棄され、Reportも新しい`--out`も作成しません。有用なデータが残る通常の依存失敗はincomplete/exit 2を維持します。preflightはGoの全発見処理を再現せず、Go 1.25以降の`go.mod` `ignore`対象directoryも保守的に走査し（250,000上限に算入）、リポジトリ外のlocal `replace`先は走査しません。preflight後の差し替えは競合のままです。親SIGKILL後、group脱出後、kernel上停止不能な状態でのcleanupは保証しません。親自身のprocess groupだけをSIGKILLしても分離されたGo子groupは残り得ます（F-01B残留リスク。外部隔離前提の条件付き受容: D3-B 2026-11-09）。wrapper/helper隔離とOS通信隔離も提供しません。無人の可変・共有CIでは引き続きTERMを先行し、強制終了時はすべての子孫を包含するcontainerやcgroupなどの隔離境界全体を対象にしてください。macOSで同等の完全回収が成立するかは未検証です。プロセス管理の利用条件と非保証事項: supervisor設計の安全性は、順序と所有権、および未回収の子のIDが予約され続けるというOSの規則の上に成り立っており、すべてのsignalの前にOSへ再問合せは行いません。StateRippleのプロセスにdebuggerや外部reaperをattachせず、child終了（SIGCHLD）の扱いを変えるコードを読み込まないでください。Linuxでは、最も強い同一性確認（pidfd）がkernelとsandboxの設定で許可されることを追加の前提とします。これらの条件内でも、子の回収とStateRippleがそれを知覚する間の短い窓（現行コードは逐次実行であり、変更のたびにreviewされる性質であって無条件保証ではない）、そして完全回収後の数値PID/PGID再利用は原理的に排除できないため、任意環境への安全性は約束できません。検証済みプラットフォーム範囲はmacOS/arm64とLinux/arm64のみです。下記の「プラットフォーム対応（プロセス安全範囲）」も参照してください。下記のrunbookを参照してください。 |
+| NF-04 | v0.1.1以降、Goコマンドの前にメタデータのみの候補preflightを実行します。下記のGoおよびnative sourceの通常名候補（先頭が`.`/`_`でない）はstatで検査し、内容は開きません。非ルートの`.`/`_`開始directory、`testdata`、`vendor`、`.git`、nested module配下は除外し、ルートmoduleは必ず検査します。特殊・dangling・不明な入力はexit 1でfail closedし、Reportは出力しません。走査は遭遇250,000 entryを上限とします。各`go`コマンドは300秒の期限と2秒のpipe WaitDelayを持ち、公開flagや環境変数の設定はありません。macOS/Linuxでは各`go`コマンドを専用のprivate supervisor配下で実行します。supervisorはStateRippleバイナリ自身をsupervisor roleとして再実行した子process（予約済み環境変数`SR_F03_ROLE`/`SR_F03_NONCE`でのみ起動し、protocol descriptorがpipeでなければstderr 1行の理由付きexit 125で拒否）であり、自身のprocess group内で実際の`go`コマンドを第二の専用process groupの直接子として起動します。workerのwaitもsignalもsupervisorだけが行います。exitをreapなしで観測し（`waitid` `WNOWAIT`）、signal権限が有効な間のみ所有groupへSIGKILLし、単一のwait完了後は二度とsignalせず、外部回収を検出した時点（観測点での`ECHILD`。検出は観測点の配置に依存し、全知ではありません）以降も恒久的にsignalを停止します（当該経路は致命的exit 125として報告）。supervisorは回収したworker終了状態を自身のexitにmirrorし（同一exit code、またはsignal dispositionを既定に戻してから同一signal）、CLIは報告された完了状態をframe順序と無関係に検証し（cause/`ECHILD`/未回収/重複は致命的）、supervisor自身の終了状態との一致を要求します。CLI自身は`go`processへsignalせず、supervisor teardownは単一goroutineで順次実行します（10秒のguard内でreapなし観測し、未終端の場合のみkill、その後に単一の`Wait`）。これにより親側のkill/wait競合を排除します。他OSはstub supervisor role付きの直接子cancelを維持します。取消時はフェーズごとにsupervisor進行の待機を制限します。取消後にsupervisorがそれ以上進行しない実行ループ中の取消は、30秒の進行期限と2秒のpipe deadline、10秒のteardown guardで抑えられます（SIGSTOP中のsupervisorで実測約42秒）。一方、取消後にsupervisorがfinalizationへ進行した場合や、finalization/drain中に初めて観測された取消は、それらの待機では抑えられず、実測66〜68秒、合成上限は約70秒です。無取消の本番経路は各コマンド300秒の期限にこれらのフェーズが加算され、SIGSTOP中のsupervisorで実測約342秒、合成上限は約370秒です（約372秒という従来の表記は本番の300秒期限を持たないテスト専用構成の値でした）。これらはカーネル進行を前提としたフェーズ依存の実測値であり保証上限ではありません。一律の取消時間契約はmaintainerの決定待ちです（G4）。CLIがSIGKILLされるとsupervisorが制御pipeのEOFを検出してworker groupを停止・回収し終了します。supervisor自身がkillされた場合、workerはCLIからsignalされず（CLIはworker PIDを所有しない）自力で終了し、StateRippleは回収しません（Decision 3残留）。旧来の観測エラー時PID安全性欠陥（F-03）は本設計で対処済みであり、残留リスクは利用条件の下でD3-B（2026-11-09）として条件付き受容済みです。timeout/取消は致命的なexit 1で、部分Go JSONは破棄され、Reportも新しい`--out`も作成しません。有用なデータが残る通常の依存失敗はincomplete/exit 2を維持します。preflightはGoの全発見処理を再現せず、Go 1.25以降の`go.mod` `ignore`対象directoryも保守的に走査し（250,000上限に算入）、リポジトリ外のlocal `replace`先は走査しません。preflight後の差し替えは競合のままです。親SIGKILL後、group脱出後、kernel上停止不能な状態でのcleanupは保証しません。親自身のprocess groupだけをSIGKILLしても分離されたGo子groupは残り得ます（F-01B残留リスク。外部隔離前提の条件付き受容: D3-B 2026-11-09）。wrapper/helper隔離とOS通信隔離も提供しません。無人の可変・共有CIでは引き続きTERMを先行し、強制終了時はすべての子孫を包含するcontainerやcgroupなどの隔離境界全体を対象にしてください。macOSで同等の完全回収が成立するかは未検証です。プロセス管理の利用条件と非保証事項: supervisor設計の安全性は、順序と所有権、および未回収の子のIDが予約され続けるというOSの規則の上に成り立っており、すべてのsignalの前にOSへ再問合せは行いません。StateRippleのプロセスにdebuggerや外部reaperをattachせず、child終了（SIGCHLD）の扱いを変えるコードを読み込まないでください。Linuxでは、最も強い同一性確認（pidfd）がkernelとsandboxの設定で許可されることを追加の前提とします。これらの条件内でも、子の回収とStateRippleがそれを知覚する間の短い窓（現行コードは逐次実行であり、変更のたびにreviewされる性質であって無条件保証ではない）、そして完全回収後の数値PID/PGID再利用は原理的に排除できないため、任意環境への安全性は約束できません。検証済みプラットフォーム範囲はmacOS/arm64とLinux/arm64のみです。下記の「プラットフォーム対応（プロセス安全範囲）」も参照してください。下記のrunbookを参照してください。 |
 | NF-05 | 公開後cleanup失敗は「公開済み」と明示してexit 1となり、一時hardlinkが残る場合があります。完全な出力を確認し、権限回復後に残留linkを除去してください。 |
 | NF-06 | 長い出力basenameは一時suffix追加でNAME_MAXを超える場合があります。短い名前を使用してください。 |
 | NF-07 | Goが除外する`testdata`配下でもtracked nested `go.mod`はincompleteです。制約を受け入れるか、解析用checkoutでfixture moduleファイルをrename/untrackしてください。v0.1.1のpreflightはnested module配下を走査しませんが、このincomplete分類は変わりません。 |
-| NEW-01の処理時間 | base embed解析はbaseの`.go`ファイルごとに`git cat-file blob`を1回起動します。Apple M1実測で100 / 1,000 / 10,000ファイルが約2.2秒 / 20.8秒 / 182秒です。大規模repositoryではCIの時間枠に考慮してください。stream型`cat-file --batch`読み取りはv0.1.2へ延期し、未実装です。 |
+| NEW-01の処理時間 | base embed解析はbaseの`.go`ファイルごとに`git cat-file blob`を1回起動します。Apple M1実測で100 / 1,000 / 10,000ファイルが約2.2秒 / 20.8秒 / 182秒です。大規模repositoryではCIの時間枠に考慮してください。stream型`cat-file --batch`読み取りはv0.1.2より後へ延期しており、未実装です。 |
 
-CLIの`help`と`version`はv0.1.1（未リリース）を表示し、通常のText Reportはbyte互換のため旧来の`StateRipple v0.1.0`見出しを維持します。別repositoryの`stateripple-skill` package 0.1.1はCLI v0.1.0を厳密に要求し、このCLI v0.1.1を自動には受け入れません。
+CLIの`help`と`version`はv0.1.2を表示し、通常のText Reportはbyte互換のため旧来の`StateRipple v0.1.0`見出しを維持します。別repositoryの`stateripple-skill` package 0.1.1はCLI v0.1.0を厳密に要求し、CLI v0.1.1およびv0.1.2を自動には受け入れません。
 
 preflightの対象拡張子は大文字小文字を区別する`.go`、`.c`、`.h`、`.cc`、`.cpp`、`.cxx`、`.hh`、`.hpp`、`.hxx`、`.m`、`.s`、`.S`、`.sx`、`.f`、`.F`、`.for`、`.f90`、`.swig`、`.swigcxx`です。インストール済みGo 1.26.1と1.27.1の`go/build`で認識される集合を確認しました。通常のnativeファイルは通過します。`.syso`は今回のbuild constraint対策から除外しますが、`.syso`に関する特殊ファイル問題がすべて不存在であるとは主張しません。
 
@@ -147,7 +149,7 @@ macOSとLinuxでは、各`go`コマンドはStateRipple親とは別の専用proc
 4. container runtimeまたはcgroup managerを使い、隔離されたjob全体を停止します。
 5. 残留プロセスがないことを確認します。
 
-親だけ、または親のprocess groupだけをkillする操作は完全回収手段ではありません。親SIGKILL時に親側でcleanupは実行されず、private supervisorのEOF検出による停止・回収はsupervisorが生存している間の所有worker groupのみを対象とします（supervisor自身がkill・停止された場合はworkerが自力で終了するだけでStateRippleによる回収はなく、Decision 3残留です。worker groupから離脱した子孫は一切の保証対象外）。この残留はF-01Bとして、外部実行環境が隔離境界を提供することを前提にv0.1.1向けに条件付き受容済みです（D3-B、2026-11-09）。Linuxではcontainer/cgroup管理を優先してください。macOSで同等の完全強制回収が成立するかは未検証であり、保証しません。v0.1.2以降の設計候補: Linux `Pdeathsig`、cgroup制御、process group構造の全面変更、検証済みSIGHUP対応。F-03（子観測エラー後のsignal安全性）は本未リリースbuildではprivate supervisor設計で対処済みです。workerのwaitを唯一所有するsupervisorだけがworkerへsignalします。signal権限は順序と所有権、および未回収の子のIDが予約され続けるというOSの規則の上で決まります（すべてのsignalの前にOSへ再問合せは行いません。reapなし観測は定義済みの観測点を対象とし、外部回収の検出は観測点の配置に依存し全知ではありません）。所有権喪失は回復ではなく致命的として扱います。解除は独立再review待ちです。
+親だけ、または親のprocess groupだけをkillする操作は完全回収手段ではありません。親SIGKILL時に親側でcleanupは実行されず、private supervisorのEOF検出による停止・回収はsupervisorが生存している間の所有worker groupのみを対象とします（supervisor自身がkill・停止された場合はworkerが自力で終了するだけでStateRippleによる回収はなく、Decision 3残留です。worker groupから離脱した子孫は一切の保証対象外）。この残留はF-01Bとして、外部実行環境が隔離境界を提供することを前提に条件付き受容済みです（D3-B、2026-11-09）。Linuxではcontainer/cgroup管理を優先してください。macOSで同等の完全強制回収が成立するかは未検証であり、保証しません。今後のリリースに向けた設計候補: Linux `Pdeathsig`、cgroup制御、process group構造の全面変更、検証済みSIGHUP対応。F-03（子観測エラー後のsignal安全性）はv0.1.1以降のprivate supervisor設計で対処済みです。workerのwaitを唯一所有するsupervisorだけがworkerへsignalします。signal権限は順序と所有権、および未回収の子のIDが予約され続けるというOSの規則の上で決まります（すべてのsignalの前にOSへ再問合せは行いません。reapなし観測は定義済みの観測点を対象とし、外部回収の検出は観測点の配置に依存し全知ではありません）。所有権喪失は回復ではなく致命的として扱います。残留リスクはD3-B（2026-11-09）として条件付き受容済みです。
 
 実測結果、互換性の範囲、対応候補は[VALIDATION.md](docs/VALIDATION.md)に記載します。
 
@@ -189,21 +191,21 @@ git status --short   # 未追跡ファイルも確認する（HEADがまだな�
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)は、`main`へのpushとpull request、および手動実行で動きます。検証だけを行います。tokenは読み取り専用（`contents: read`）で、公開処理はなく、使うActionは公式の`actions/checkout`と`actions/setup-go`のみで、どちらもcommit SHAに固定しています。コマンド、timeout、オフライン検査の範囲、初回Release前の必須ゲートは[docs/CI.md](docs/CI.md)（英語）にあります。
 
-- **Go。** 1.26と1.27が対応toolchainであり、CIマトリクス全体です。1.26が最低version（`go.mod`の`go 1.26`）、1.27が現行系列で、1.23〜1.25はGoのセキュリティサポート対象外かつStateRipple v0.1.1をビルドできません。`check-latest: true`で各系列の現行セキュリティ修正パッチを選び、実際のversionをログ出力して検証します。すべて実際のtoolchainで実行し、`GOTOOLCHAIN=local`で自動切り替えを防ぎます。
+- **Go。** 1.26と1.27が対応toolchainであり、CIマトリクス全体です。1.26が最低version（`go.mod`の`go 1.26`）、1.27が現行系列で、1.23〜1.25はGoのセキュリティサポート対象外かつStateRipple v0.1.1以降をビルドできません。`check-latest: true`で各系列の現行セキュリティ修正パッチを選び、実際のversionをログ出力して検証します。すべて実際のtoolchainで実行し、`GOTOOLCHAIN=local`で自動切り替えを防ぎます。
 - **Git。** `analyze`を実行するもの（Gitを使うテストを含む）にはGit 2.45以上が必要です。CIは最初のステップで確認し、足りなければ明確に失敗します。versionは数値で比較し、skipはしません。
 - **オフライン。** `GOPROXY=off`や`GIT_NO_LAZY_FETCH=1`などはGo/Gitの取得制御であり、ネットワーク遮断ではありません。ビルド済みバイナリは、空のLinux network namespaceの中で、GitもGoも見えない状態にして`simulate`、`help`、`version`、Goldenのhash、終了コードを検証します。実際の`analyze`は別のnamespaceで実行します。
 - **実行テストとクロスコンパイル。** CIはLinuxで全テストを、macOS arm64（`macos-15`）ではnetwork namespaceを使わないテスト群を実行します。他OS向けのビルドは、コンパイルできることの確認であり動作の確認ではありません。Windows、BSDでの実行はCIの対象外です。macOSのjobは通常の回帰検証であり、F-03 Runtime certificationではありません。
-- **状態。** v0.1.0のworkflowは、`main`へのpush、手動`workflow_dispatch`（long shuffleを含む）、`pull_request`の3経路すべてでGitHub Actions上で成功しています。v0.1.1のリリース候補の変更（1.26/1.27マトリックス、`check-latest`、v0.1.1版数の期待値、Option 2a・RR-06・macOS arm64の各job）は、リリースブランチ上の手動`workflow_dispatch`で実行します。Release前に、リリースcommitに紐づく成功Runの記録が必要です。証拠とRelease前チェックリストは[docs/CI.md](docs/CI.md)と[docs/VALIDATION.md](docs/VALIDATION.md)にあります。PR単位のconcurrency取消しは未観測です（追い越されたRunはありません）。
+- **状態。** 現行workflowは1.26/1.27マトリックス、`check-latest`、v0.1.2版数の期待値、Option 2a・RR-06・macOS arm64の各jobを`main`へのpush・pull requestおよび手動`workflow_dispatch`で検証します。Release前に、リリースcommitに紐づく成功Runの記録が必要です。証拠とRelease前チェックリストは[docs/CI.md](docs/CI.md)と[docs/VALIDATION.md](docs/VALIDATION.md)にあります。PR単位のconcurrency取消しは未観測です（追い越されたRunはありません）。
 
 [設計](docs/ARCHITECTURE.md)、[スキーマ](docs/SCHEMA.md)、[検証証拠](docs/VALIDATION.md)を参照してください。Mandalaは開発上の宣言済み必須項目の追跡にだけ使用します。StateRipple本体の依存関係やドメインモデルには含めません。
 
 ## 将来の候補
 
-- v0.1.1（未リリース、信頼性）：NF-04特殊入力preflight（メタデータのみ、250,000 entry上限）、Goコマンドごとの300秒期限と2秒pipe WaitDelay、macOS/Linuxでの所有process groupへのSIGKILL。base embed解析のstream型`git cat-file --batch`読み取り、Git子プロセス数の削減、tracked symlinkとnested fixtureの扱いの改善、`go.mod` `ignore`を考慮したpreflight走査はv0.1.2以降へ延期します。
+- 今後の0.1.x（信頼性・性能）：base embed解析のstream型`git cat-file --batch`読み取り、ディレクトリ索引を用いたbase embed照合、Git子プロセス数の削減、tracked symlinkとnested fixtureの扱いの改善、`go.mod` `ignore`を考慮したpreflight走査。
 - v0.2.0（入力の拡張）：stdinからのSnapshot、Graph/Seedの明示入力、Changed Files Adapter、Git AdapterとGo Adapterの分離、構造化Diagnostics、明示的なcompletenessオブジェクトを持つReport v2、`test_targets`の投影とテスト向け文言を汎用CoreからAdapter側の結果へ移す責務分離。
 - それ以降：`ruleset`による複数Ruleの選択、完了基準を宣言する非単調Rule・Conway型Rule、多状態セル、AIエージェント向けの構造化入出力。
 
-v0.1.2以降の項目は候補であり、実装済み機能ではありません。v0.1.1のRuleは1つ（RiskPropagationV1）、入力形式は1つ（Snapshotファイル。stdinは未対応）、Adapterは1つ（Git + Go）です。コード修正、テスト実行、AI API接続、動的プラグインロードは行いません。
+上記の項目は候補であり、実装済み機能ではありません。v0.1.2のRuleは1つ（RiskPropagationV1）、入力形式は1つ（Snapshotファイル。stdinは未対応）、Adapterは1つ（Git + Go）です。コード修正、テスト実行、AI API接続、動的プラグインロードは行いません。
 
 ## ライセンス
 
